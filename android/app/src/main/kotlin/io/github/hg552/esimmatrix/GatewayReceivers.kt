@@ -7,7 +7,7 @@ import android.content.Intent
 
 internal class GatewayAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (BuildConfig.FLAVOR != "m") return
+        if (BuildConfig.FLAVOR !in setOf("m", "privileged")) return
         RemoteGatewayForegroundService.start(context, RemoteGatewayForegroundService.ACTION_RECOVER)
     }
 }

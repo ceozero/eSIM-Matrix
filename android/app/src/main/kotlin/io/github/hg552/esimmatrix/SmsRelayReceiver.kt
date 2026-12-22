@@ -296,7 +296,7 @@ internal class SmsRelayReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION ||
-            BuildConfig.FLAVOR !in setOf("nexus", "m")
+            BuildConfig.FLAVOR !in setOf("nexus", "m", "privileged")
         ) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
             context.checkSelfPermission(Manifest.permission.RECEIVE_SMS) != android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -335,7 +335,7 @@ internal class CallRelayReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != TelephonyManager.ACTION_PHONE_STATE_CHANGED ||
-            BuildConfig.FLAVOR !in setOf("nexus", "m")
+            BuildConfig.FLAVOR !in setOf("nexus", "m", "privileged")
         ) return
         val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
         if (state != TelephonyManager.EXTRA_STATE_RINGING) return

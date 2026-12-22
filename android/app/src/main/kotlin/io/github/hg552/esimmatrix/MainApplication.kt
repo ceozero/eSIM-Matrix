@@ -12,13 +12,14 @@ class MainApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        if (BuildConfig.FLAVOR != "m") return
+        if (BuildConfig.FLAVOR !in setOf("m", "privileged")) return
 
         val engine = FlutterEngine(this)
         engine.plugins.add(NBridgePlugin())
         engine.plugins.add(OmapiPlugin())
         engine.plugins.add(TelephonyPlugin())
         engine.plugins.add(NetworkStatusPlugin())
+        engine.plugins.add(VowifiPlugin())
         engine.plugins.add(CellularDataGuardianPlugin())
         engine.plugins.add(SmsRelayPlugin())
         engine.plugins.add(CertificatePlugin())

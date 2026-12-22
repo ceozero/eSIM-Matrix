@@ -189,7 +189,7 @@ class OmapiPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         // Register SIM state receiver
         val filter = IntentFilter("android.intent.action.SIM_STATE_CHANGED")
         binding.applicationContext.registerReceiver(simStateReceiver, filter)
-        if (BuildConfig.FLAVOR == "m") {
+        if (BuildConfig.FLAVOR in setOf("m", "privileged")) {
             ensureServiceAttached("engine attach")
         }
     }
@@ -281,7 +281,7 @@ class OmapiPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
 
     override fun onDetachedFromActivity() {
         Log.i(TAG, "onDetachedFromActivity")
-        if (BuildConfig.FLAVOR == "m") {
+        if (BuildConfig.FLAVOR in setOf("m", "privileged")) {
             // In the cached-engine Multi variant, the engine outlives MainActivity for headless
             // gateway operations. Clean up any open channels/sessions when no profile switch is
             // active, but keep SEService and lifecycleCoordinator alive.

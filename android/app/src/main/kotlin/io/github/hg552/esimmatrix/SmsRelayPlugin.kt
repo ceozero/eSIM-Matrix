@@ -136,14 +136,14 @@ class SmsRelayPlugin :
 
     private fun isAvailable(): Boolean {
         val context = appContext ?: return false
-        return BuildConfig.FLAVOR in setOf("nexus", "m") &&
+        return BuildConfig.FLAVOR in setOf("nexus", "m", "privileged") &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
     }
 
     private fun isGatewayAvailable(): Boolean {
         val context = appContext ?: return false
-        return BuildConfig.FLAVOR == "m" &&
+        return BuildConfig.FLAVOR in setOf("m", "privileged") &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
     }

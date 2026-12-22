@@ -13,7 +13,7 @@ internal class GatewayBootReceiver : BroadcastReceiver() {
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
-        if (BuildConfig.FLAVOR != "m") return
+        if (BuildConfig.FLAVOR !in setOf("m", "privileged")) return
         val action = intent?.action ?: return
         val isBoot = action == Intent.ACTION_BOOT_COMPLETED ||
             action == Intent.ACTION_LOCKED_BOOT_COMPLETED ||

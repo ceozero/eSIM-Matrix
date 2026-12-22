@@ -5,10 +5,10 @@ import io.flutter.embedding.engine.FlutterEngine
 
 class MainActivity : FlutterActivity() {
     override fun getCachedEngineId(): String? =
-        if (BuildConfig.FLAVOR == "m") MainApplication.FLUTTER_ENGINE_ID else null
+        if (BuildConfig.FLAVOR in setOf("m", "privileged")) MainApplication.FLUTTER_ENGINE_ID else null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
-        if (BuildConfig.FLAVOR == "m") return
+        if (BuildConfig.FLAVOR in setOf("m", "privileged")) return
         super.configureFlutterEngine(flutterEngine)
         flutterEngine.plugins.add(NBridgePlugin())
         flutterEngine.plugins.add(OmapiPlugin())

@@ -85,7 +85,7 @@ android {
         create("privileged") {
             dimension = "version"
             applicationId = "io.github.hg552.esimmatrix.privileged"
-            manifestPlaceholders["appName"] = "NekokoLPA 2 Community Rooted"
+            manifestPlaceholders["appName"] = "eSIM-Matrix Rooted"
             signingConfig = signingConfigs.getByName("community")
         }
 
