@@ -2435,7 +2435,7 @@ class RemoteGatewayService {
           HttpStatus.ok,
           {
             'deliveredCount': delivered,
-            if (id != null) 'id': id,
+            'id': ?id,
           },
         );
       } else if (request.method == 'POST' && path == '/api/v1/download') {
@@ -2530,7 +2530,7 @@ class RemoteGatewayService {
           }
           await settings.setProxyNodeForIccid(
             body['iccid'] as String,
-            nodeVal,
+            nodeVal is String ? nodeVal : null,
           );
         }
         _proxyLinkage.updateConfig(
@@ -2621,7 +2621,10 @@ class RemoteGatewayService {
           if (rule != null && rule is! String) {
             throw const RemoteGatewayException('invalid_config');
           }
-          await settings.setMockLocationForIccid(iccid.trim(), rule);
+          await settings.setMockLocationForIccid(
+            iccid.trim(),
+            rule is String ? rule : null,
+          );
         }
         await _writeJson(request.response, HttpStatus.ok, {
           'status': 'saved',
