@@ -117,3 +117,5 @@ flutter:
     - assets/fonts/static/
     - assets/ts43/entitlement.json
     - assets/ts43/odsa_service_flow.js
+    - assets/web/gateway_console.html
+    - assets/web/jsqr.js

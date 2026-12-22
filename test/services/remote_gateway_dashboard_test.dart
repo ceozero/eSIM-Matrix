@@ -92,6 +92,16 @@ void main() {
       expect(body, contains('id="guardBox"'));
       expect(body, contains('id="barkBox"'));
       expect(body, contains('/api/v1/dashboard'));
+      expect(body, contains('/jsqr.js'));
+    });
+
+    test('jsqr asset is served without a token', () async {
+      final response = await get('/jsqr.js', auth: false);
+      final body = await response.transform(utf8.decoder).join();
+      expect(response.statusCode, HttpStatus.ok);
+      expect(response.headers.contentType?.mimeType, 'application/javascript');
+      expect(body, isNotEmpty);
+      expect(body, contains('jsQR'));
     });
 
     test('dashboard endpoint rejects a missing token', () async {
@@ -459,6 +469,160 @@ void main() {
       expect((cleared.body! as Map)['enabled'], isFalse);
       expect((cleared.body! as Map)['keyConfigured'], isFalse);
     });
+
+    test('delete request supports 1-based slot index and dashboard exposes enriched fields', () async {
+      final dashboard = jsonDecode(
+        await (await get('/api/v1/dashboard')).transform(utf8.decoder).join(),
+      ) as Map;
+      final profiles = (dashboard['profiles'] as List).cast<Map>();
+      expect(profiles.first['iccid'], '8901000000000000001');
+      expect(profiles.first['isDefault'], isA<bool>());
+      expect(dashboard['keepAliveRules'], isA<List>());
+      expect(dashboard['vowifi'], isA<Map>());
+
+      final statusMap = dashboard['status'] as Map;
+      expect(statusMap['switchCooldownSeconds'], RemoteGatewayService.switchCooldown.inSeconds);
+      expect(statusMap['cooldownRemainingSeconds'], isA<int>());
+
+      final reqByIdx = await post('/api/v1/delete/request', payload: {'profile': '2'});
+      expect(reqByIdx.status, HttpStatus.ok);
+      final reqBody = reqByIdx.body! as Map;
+      expect(reqBody['state'], 'confirm_required');
+      expect(reqBody['iccid'], '8901000000000000002');
+      expect(reqBody['token'], isA<String>());
+    });
+
+    test('location config updates linkage settings, per-card rules, and rejects bad mode', () async {
+      answerMockLocation(idleLocation);
+      addTearDown(() async {
+        await AppSettings().setMockLocationLinkageEnabled(false);
+        await AppSettings().setMockLocationMode('system');
+        await AppSettings().setMockLocationAutoRestore(true);
+        await AppSettings().setMockLocationCustomRules(const {});
+      });
+      final bad = await post('/api/v1/location/config', payload: {'mode': 'root_magic'});
+      expect(bad.status, HttpStatus.conflict);
+      expect((bad.body! as Map)['error'], 'invalid_mode');
+
+      final updated = await post(
+        '/api/v1/location/config',
+        payload: {
+          'linkageEnabled': true,
+          'mode': 'shizuku',
+          'autoRestore': false,
+          'iccid': '8901000000000000002',
+          'rule': '22.2988,114.1722',
+        },
+      );
+      expect(updated.status, HttpStatus.ok);
+      final body = updated.body! as Map;
+      expect(body['linkageEnabled'], isTrue);
+      expect(body['configuredMode'], 'shizuku');
+      expect(body['autoRestore'], isFalse);
+      expect((body['customRules'] as Map)['8901000000000000002'], '22.2988,114.1722');
+      expect(AppSettings().mockLocationMode, 'shizuku');
+
+      final profiles = (jsonDecode(
+        await (await get('/api/v1/profiles')).transform(utf8.decoder).join(),
+      ) as Map)['profiles'] as List;
+      expect((profiles[1] as Map)['locationRule'], '22.2988,114.1722');
+    });
+
+    test('keepalive supports custom dwellSeconds, enabled=false removal, and DELETE', () async {
+      final created = await post(
+        '/api/v1/keepalive',
+        payload: {
+          'profile': '2',
+          'intervalDays': 45,
+          'dwellSeconds': 300,
+          'enabled': true,
+        },
+      );
+      expect(created.status, HttpStatus.ok);
+      final createdBody = created.body! as Map;
+      expect(createdBody['state'], 'keepalive_set');
+      expect(createdBody['intervalDays'], 45);
+      expect(createdBody['dwellSeconds'], 300);
+
+      final removedByFlag = await post(
+        '/api/v1/keepalive',
+        payload: {'profile': '2', 'enabled': false},
+      );
+      expect(removedByFlag.status, HttpStatus.ok);
+      expect((removedByFlag.body! as Map)['state'], 'keepalive_removed');
+
+      await post(
+        '/api/v1/keepalive',
+        payload: {'profile': '8901000000000000002', 'intervalDays': 60, 'dwellSeconds': 240},
+      );
+      final deleted = await delete('/api/v1/keepalive?iccid=8901000000000000002');
+      expect(deleted.status, HttpStatus.ok);
+      expect((deleted.body! as Map)['state'], 'keepalive_removed');
+
+      final rules = (jsonDecode(
+        await (await get('/api/v1/keepalive')).transform(utf8.decoder).join(),
+      ) as Map)['rules'] as List;
+      expect(rules, isEmpty);
+    });
+
+    test('sms retry forwards id and sms history delete removes one or clears all', () async {
+      final retried = await post('/api/v1/sms/retry', payload: {'id': 'older'});
+      expect(retried.status, HttpStatus.ok);
+      expect((retried.body! as Map)['id'], 'older');
+      expect(relay.lastRetriedId, 'older');
+
+      final deletedOne = await delete('/api/v1/sms/history?id=older');
+      expect(deletedOne.status, HttpStatus.ok);
+      expect((deletedOne.body! as Map)['status'], 'deleted');
+      var remaining = (jsonDecode(
+        await (await get('/api/v1/sms/history?limit=10')).transform(utf8.decoder).join(),
+      ) as Map)['messages'] as List;
+      expect(remaining.length, 1);
+      expect((remaining.single as Map)['id'], 'newest');
+
+      final cleared = await delete('/api/v1/sms/history?all=1');
+      expect(cleared.status, HttpStatus.ok);
+      expect((cleared.body! as Map)['status'], 'cleared');
+      remaining = (jsonDecode(
+        await (await get('/api/v1/sms/history?limit=10')).transform(utf8.decoder).join(),
+      ) as Map)['messages'] as List;
+      expect(remaining, isEmpty);
+    });
+
+    test('relay endpoint masks identifiers and triggers channel test', () async {
+      final res = await get('/api/v1/relay');
+      expect(res.statusCode, HttpStatus.ok);
+      final raw = await res.transform(utf8.decoder).join();
+      expect(raw, isNot(contains('ch_7a4c947e0aa1')));
+      final body = jsonDecode(raw) as Map;
+      expect(body['mode'], SmsRelayMode.cfWorker);
+      expect(body['cfChannelIdMasked'], 'ch_7a4…0aa1');
+      expect(body['cfTokenConfigured'], isTrue);
+
+      final testRes = await post('/api/v1/relay/test');
+      expect(testRes.status, HttpStatus.ok);
+      expect((testRes.body! as Map)['success'], isTrue);
+      expect(relay.relayTestCalls, 1);
+    });
+
+    test('DELETE /api/v1/logs clears recorded failures', () async {
+      final failRes = await post('/api/v1/location', payload: {'label': 'missing coords'});
+      expect(failRes.status, HttpStatus.conflict);
+
+      var logs = (jsonDecode(
+        await (await get('/api/v1/logs')).transform(utf8.decoder).join(),
+      ) as Map)['failures'] as List;
+      expect(logs, isNotEmpty);
+
+      final cleared = await delete('/api/v1/logs');
+      expect(cleared.status, HttpStatus.ok);
+      expect((cleared.body! as Map)['failures'], isEmpty);
+
+      logs = (jsonDecode(
+        await (await get('/api/v1/logs')).transform(utf8.decoder).join(),
+      ) as Map)['failures'] as List;
+      expect(logs, isEmpty);
+    });
   });
 }
 
@@ -545,7 +709,38 @@ class _Profiles implements RemoteProfileControl {
 }
 
 class _Relay extends SmsRelayService {
-  _Relay();
+  _Relay() {
+    historyEntries = [
+      SmsHistoryEntry(
+        id: 'newest',
+        sender: 'AuthBank',
+        body: 'Your verification code is 194820.',
+        otp: '194820',
+        slotIndex: 1,
+        carrierName: 'Elisa',
+        receivedAtMillis: DateTime.now().millisecondsSinceEpoch,
+        mode: SmsRelayMode.telegram,
+        delivered: true,
+        errorCode: null,
+      ),
+      SmsHistoryEntry(
+        id: 'older',
+        sender: 'ServiceAlert',
+        body: 'No numeric code here.',
+        otp: null,
+        slotIndex: 1,
+        carrierName: 'Elisa',
+        receivedAtMillis: DateTime.now().millisecondsSinceEpoch - 60000,
+        mode: SmsRelayMode.telegram,
+        delivered: false,
+        errorCode: 'network_error',
+      ),
+    ];
+  }
+
+  late List<SmsHistoryEntry> historyEntries;
+  String? lastRetriedId;
+  int relayTestCalls = 0;
 
   bool barkEnabled = false;
   String barkServerUrl = 'https://api.day.app';
@@ -598,32 +793,33 @@ class _Relay extends SmsRelayService {
   );
 
   @override
-  Future<List<SmsHistoryEntry>> loadHistory() async => [
-    SmsHistoryEntry(
-      id: 'newest',
-      sender: 'AuthBank',
-      body: 'Your verification code is 194820.',
-      otp: '194820',
-      slotIndex: 1,
-      carrierName: 'Elisa',
-      receivedAtMillis: DateTime.now().millisecondsSinceEpoch,
-      mode: SmsRelayMode.telegram,
-      delivered: true,
-      errorCode: null,
-    ),
-    SmsHistoryEntry(
-      id: 'older',
-      sender: 'ServiceAlert',
-      body: 'No numeric code here.',
-      otp: null,
-      slotIndex: 1,
-      carrierName: 'Elisa',
-      receivedAtMillis: DateTime.now().millisecondsSinceEpoch - 60000,
-      mode: SmsRelayMode.telegram,
-      delivered: false,
-      errorCode: 'network_error',
-    ),
-  ];
+  Future<List<SmsHistoryEntry>> loadHistory() async =>
+      List<SmsHistoryEntry>.unmodifiable(historyEntries);
+
+  @override
+  Future<void> deleteHistoryItem(String id) async {
+    historyEntries.removeWhere((e) => e.id == id);
+  }
+
+  @override
+  Future<void> clearHistory() async {
+    historyEntries.clear();
+  }
+
+  @override
+  Future<void> testTelegram() async {
+    relayTestCalls++;
+  }
+
+  @override
+  Future<void> testWebhook() async {
+    relayTestCalls++;
+  }
+
+  @override
+  Future<void> testCfWorker() async {
+    relayTestCalls++;
+  }
 
   @override
   Future<SmsRelayConfiguration> loadConfiguration() async =>
@@ -699,5 +895,8 @@ class _Relay extends SmsRelayService {
   }
 
   @override
-  Future<int> retryFailedHistory({String? id}) async => 1;
+  Future<int> retryFailedHistory({String? id}) async {
+    lastRetriedId = id;
+    return 1;
+  }
 }

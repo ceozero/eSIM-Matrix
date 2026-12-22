@@ -5,7 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
-import 'package:flutter/services.dart' show PlatformException;
+import 'package:flutter/services.dart' show PlatformException, rootBundle;
 import 'package:logging/logging.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -381,7 +381,19 @@ class RemoteGatewayService {
 
   Future<List<Map<String, Object?>>> listProfiles() async {
     final profiles = await _profiles.listProfiles();
-    return profiles.map(_profileJson).toList(growable: false);
+    final savedDefault = await _loadDefault();
+    final defaultIccid = savedDefault?.iccid ?? _session?.defaultIccid;
+    final settings = AppSettings();
+    return profiles
+        .map(
+          (profile) => _profileJson(
+            profile,
+            isDefault: defaultIccid != null && profile.iccid == defaultIccid,
+            proxyNode: settings.proxyNodeForIccid(profile.iccid),
+            locationRule: settings.mockLocationForIccid(profile.iccid),
+          ),
+        )
+        .toList(growable: false);
   }
 
   Future<Map<String, Object?>> status() async {
@@ -408,6 +420,15 @@ class RemoteGatewayService {
       health = await _smsRelay.getDeviceHealth();
     } catch (_) {}
     final keepAliveRules = await listKeepAliveRules();
+    final lastSwitchMillis = prefs.getInt(_lastSwitchKey);
+    final cooldownRemainingSeconds = lastSwitchMillis == null
+        ? 0
+        : max(
+            0,
+            ((lastSwitchMillis + switchCooldown.inMilliseconds - nowMillis) /
+                    1000)
+                .ceil(),
+          );
     int registeredChats = 0;
     try {
       registeredChats = await TelegramRegistry.instance.subscriberCount();
@@ -479,7 +500,9 @@ class RemoteGatewayService {
         'lastResult': _lastGuardResult?.toJson(),
       },
       'lastTelegramError': _lastTelegramError,
-      'lastSwitchEpochMillis': prefs.getInt(_lastSwitchKey),
+      'lastSwitchEpochMillis': lastSwitchMillis,
+      'switchCooldownSeconds': switchCooldown.inSeconds,
+      'cooldownRemainingSeconds': cooldownRemainingSeconds,
     };
   }
 
@@ -599,27 +622,29 @@ class RemoteGatewayService {
   Future<Map<String, Object?>> setKeepAliveRule(
     String selector, {
     required int intervalDays,
+    int? dwellSeconds,
   }) => _serialize(() async {
     if (!_running) throw const RemoteGatewayException('gateway_stopped');
+    if (intervalDays <= 0) {
+      return _removeKeepAliveRuleInternal(selector);
+    }
     final profiles = await _profiles.listProfiles();
     final target = _resolveProfileSelector(profiles, selector);
     final rules = await _loadKeepAliveRules();
+    final existing = rules.where((r) => r.iccid == target.iccid).firstOrNull;
     rules.removeWhere((r) => r.iccid == target.iccid);
-    if (intervalDays <= 0) {
-      await _saveKeepAliveRules(rules);
-      return {
-        'state': 'keepalive_removed',
-        'target': target.alias,
-        'iccid': target.iccid,
-      };
-    }
     final clampedDays = intervalDays.clamp(1, 365);
+    final effectiveDwell =
+        (dwellSeconds ?? existing?.dwellSeconds ?? 180).clamp(30, 1800);
+    final lastRun = existing != null && existing.lastRunEpochMillis > 0
+        ? existing.lastRunEpochMillis
+        : DateTime.now().millisecondsSinceEpoch;
     final rule = _KeepAliveRule(
       iccid: target.iccid,
       alias: target.alias,
       intervalDays: clampedDays,
-      dwellSeconds: 180,
-      lastRunEpochMillis: DateTime.now().millisecondsSinceEpoch,
+      dwellSeconds: effectiveDwell,
+      lastRunEpochMillis: lastRun,
     );
     rules.add(rule);
     await _saveKeepAliveRules(rules);
@@ -628,9 +653,54 @@ class RemoteGatewayService {
       'target': target.alias,
       'iccid': target.iccid,
       'intervalDays': clampedDays,
+      'dwellSeconds': effectiveDwell,
       'nextRunEpochMillis': rule.nextRunEpochMillis,
     };
   });
+
+  Future<Map<String, Object?>> removeKeepAliveRule(String selector) =>
+      _serialize(() => _removeKeepAliveRuleInternal(selector));
+
+  Future<Map<String, Object?>> _removeKeepAliveRuleInternal(
+    String selector,
+  ) async {
+    if (!_running) throw const RemoteGatewayException('gateway_stopped');
+    final clean = selector.trim().toLowerCase();
+    if (clean.isEmpty) throw const RemoteGatewayException('profile_required');
+    final rules = await _loadKeepAliveRules();
+    final byIccid = rules.where((r) => r.iccid.toLowerCase() == clean).toList();
+    if (byIccid.isNotEmpty) {
+      final removed = byIccid.first;
+      rules.removeWhere((r) => r.iccid == removed.iccid);
+      await _saveKeepAliveRules(rules);
+      return {
+        'state': 'keepalive_removed',
+        'target': removed.alias,
+        'iccid': removed.iccid,
+      };
+    }
+    final byAlias =
+        rules.where((r) => r.alias.trim().toLowerCase() == clean).toList();
+    if (byAlias.length == 1) {
+      final removed = byAlias.single;
+      rules.removeWhere((r) => r.iccid == removed.iccid);
+      await _saveKeepAliveRules(rules);
+      return {
+        'state': 'keepalive_removed',
+        'target': removed.alias,
+        'iccid': removed.iccid,
+      };
+    }
+    final profiles = await _profiles.listProfiles();
+    final target = _resolveProfileSelector(profiles, selector);
+    rules.removeWhere((r) => r.iccid == target.iccid);
+    await _saveKeepAliveRules(rules);
+    return {
+      'state': 'keepalive_removed',
+      'target': target.alias,
+      'iccid': target.iccid,
+    };
+  }
 
   Future<Map<String, Object?>> runKeepAliveNow(String selector) =>
       _serialize(() async {
@@ -687,19 +757,8 @@ class RemoteGatewayService {
   Future<Map<String, Object?>> requestDeleteProfile(String selector) =>
       _serialize(() async {
     if (!_running) throw const RemoteGatewayException('gateway_stopped');
-    final normalizedSelector = selector.trim().toLowerCase();
-    if (normalizedSelector.isEmpty) throw const RemoteGatewayException('profile_required');
-
     final profiles = await _profiles.listProfiles();
-    if (profiles.isEmpty) throw const RemoteGatewayException('no_profiles');
-
-    final candidates = profiles.where((profile) {
-      return profile.iccid.toLowerCase() == normalizedSelector ||
-          profile.alias.trim().toLowerCase() == normalizedSelector;
-    }).toList();
-    if (candidates.isEmpty) throw const RemoteGatewayException('profile_not_found');
-    if (candidates.length > 1) throw const RemoteGatewayException('profile_alias_ambiguous_use_iccid');
-    final target = candidates.single;
+    final target = _resolveProfileSelector(profiles, selector);
 
     if (target.enabled) {
       throw const RemoteGatewayException('cannot_delete_active_profile');
@@ -1331,6 +1390,7 @@ class RemoteGatewayService {
     return {
       'injecting': status.isMocking,
       'mode': status.mode,
+      'configuredMode': settings.mockLocationMode,
       'latitude': status.isMocking ? status.latitude : last?.latitude,
       'longitude': status.isMocking ? status.longitude : last?.longitude,
       'accuracy': status.accuracy,
@@ -1341,6 +1401,7 @@ class RemoteGatewayService {
       'linkageEnabled': settings.mockLocationLinkageEnabled,
       'autoRestore': settings.mockLocationAutoRestore,
       'lastRule': settings.lastMockLocationRule,
+      'customRules': settings.mockLocationCustomRules,
     };
   }
 
@@ -2191,13 +2252,27 @@ class RemoteGatewayService {
 
   Future<void> _handleHttpRequest(HttpRequest request) async {
     try {
-      if (request.method == 'GET' && request.uri.path == '/') {
+      if (request.method == 'GET' &&
+          (request.uri.path == '/' || request.uri.path == '/index.html')) {
+        final html = await _consoleHtml();
         request.response
           ..statusCode = HttpStatus.ok
           ..headers.contentType = ContentType.html
           ..headers.set(HttpHeaders.serverHeader, 'eSIM-Matrix Gateway')
           ..headers.set(HttpHeaders.cacheControlHeader, 'no-store')
-          ..write(_dashboardHtml);
+          ..write(html);
+        await request.response.close();
+        return;
+      }
+      if (request.method == 'GET' && request.uri.path == '/jsqr.js') {
+        final script = await _jsQrScript();
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType =
+              ContentType('application', 'javascript', charset: 'utf-8')
+          ..headers.set(HttpHeaders.serverHeader, 'eSIM-Matrix Gateway')
+          ..headers.set(HttpHeaders.cacheControlHeader, 'public, max-age=86400')
+          ..write(script);
         await request.response.close();
         return;
       }
@@ -2229,15 +2304,7 @@ class RemoteGatewayService {
         final ok = await _profiles.accelerateNetworkSearch();
         await _writeJson(request.response, HttpStatus.ok, {'status': 'kicked', 'success': ok});
       } else if (request.method == 'GET' && path == '/api/v1/vowifi') {
-        final status = await _profiles.vowifiStatus();
-        await _writeJson(request.response, HttpStatus.ok, {
-          'available': status?.available ?? false,
-          'enabled': status?.enabled ?? false,
-          'mode': status?.mode.value,
-          'roamingEnabled': status?.roamingEnabled ?? false,
-          'roamingMode': status?.roamingMode.value,
-          'error': status?.error,
-        });
+        await _writeJson(request.response, HttpStatus.ok, await _vowifiJson());
       } else if (request.method == 'POST' && path == '/api/v1/vowifi/enabled') {
         final body = await _readJsonBody(request);
         final enabled = body['enabled'];
@@ -2261,6 +2328,16 @@ class RemoteGatewayService {
           'success': status != null,
           'enabled': status?.enabled ?? false,
           'mode': status?.mode.value,
+        });
+      } else if (request.method == 'POST' && path == '/api/v1/vowifi/roaming') {
+        final body = await _readJsonBody(request);
+        final enabled = body['enabled'];
+        if (enabled is! bool) throw const RemoteGatewayException('enabled_required');
+        final status = await _profiles.setVowifiRoamingEnabled(enabled);
+        await _writeJson(request.response, HttpStatus.ok, {
+          'success': status != null,
+          'roamingEnabled': status?.roamingEnabled ?? false,
+          'roamingMode': status?.roamingMode.value,
         });
       } else if (request.method == 'POST' && path == '/api/v1/vowifi/reload') {
         final ok = await _profiles.reloadVowifi();
@@ -2307,20 +2384,59 @@ class RemoteGatewayService {
             HttpStatus.ok,
             await runKeepAliveNow(profile),
           );
-        } else {
-          final days = (body['intervalDays'] as num?)?.toInt() ?? 90;
+        } else if (body['enabled'] == false) {
           await _writeJson(
             request.response,
             HttpStatus.ok,
-            await setKeepAliveRule(profile, intervalDays: days),
+            await removeKeepAliveRule(profile),
+          );
+        } else {
+          final days = (body['intervalDays'] as num?)?.toInt() ?? 90;
+          final dwell = (body['dwellSeconds'] as num?)?.toInt();
+          await _writeJson(
+            request.response,
+            HttpStatus.ok,
+            await setKeepAliveRule(
+              profile,
+              intervalDays: days,
+              dwellSeconds: dwell,
+            ),
           );
         }
-      } else if (request.method == 'POST' && path == '/api/v1/sms/retry') {
-        final delivered = await _retryFailedSms(automatic: false);
+      } else if (request.method == 'DELETE' && path == '/api/v1/keepalive') {
+        var selector = request.uri.queryParameters['iccid'] ??
+            request.uri.queryParameters['profile'];
+        if (selector == null || selector.trim().isEmpty) {
+          final body = await _readJsonBody(request).catchError(
+            (_) => <String, Object?>{},
+          );
+          final raw = body['iccid'] ?? body['profile'];
+          if (raw is String) selector = raw;
+        }
+        if (selector == null || selector.trim().isEmpty) {
+          throw const RemoteGatewayException('profile_required');
+        }
         await _writeJson(
           request.response,
           HttpStatus.ok,
-          {'deliveredCount': delivered},
+          await removeKeepAliveRule(selector),
+        );
+      } else if (request.method == 'POST' && path == '/api/v1/sms/retry') {
+        final body = await _readJsonBody(request).catchError(
+          (_) => <String, Object?>{},
+        );
+        final rawId = body['id'];
+        final id = rawId is String && rawId.trim().isNotEmpty
+            ? rawId.trim()
+            : null;
+        final delivered = await _retryFailedSms(automatic: false, id: id);
+        await _writeJson(
+          request.response,
+          HttpStatus.ok,
+          {
+            'deliveredCount': delivered,
+            if (id != null) 'id': id,
+          },
         );
       } else if (request.method == 'POST' && path == '/api/v1/download') {
         final body = await _readJsonBody(request);
@@ -2348,6 +2464,9 @@ class RemoteGatewayService {
         );
         final currentNode = await _proxyLinkage.getCurrentNode(settings.proxyTargetGroup);
         final groups = await _proxyLinkage.getSelectorGroups();
+        final activeGroup = groups
+            .where((g) => g.name == settings.proxyTargetGroup)
+            .firstOrNull;
         await _writeJson(request.response, HttpStatus.ok, {
           'enabled': settings.proxyLinkageEnabled,
           'controllerUrl': settings.proxyControllerUrl,
@@ -2357,6 +2476,16 @@ class RemoteGatewayService {
           'lastLinkedNode': _lastLinkedProxyNode,
           'snapshotNode': _proxySnapshot?.node,
           'selectorGroups': groups.map((g) => g.name).toList(),
+          'groups': groups
+              .map((g) => {'name': g.name, 'now': g.now, 'all': g.all})
+              .toList(growable: false),
+          'group': activeGroup == null
+              ? null
+              : {
+                  'name': activeGroup.name,
+                  'now': activeGroup.now,
+                  'all': activeGroup.all,
+                },
           'customRules': settings.proxyCustomRules,
         });
       } else if (request.method == 'POST' && path == '/api/v1/proxy/test') {
@@ -2393,6 +2522,16 @@ class RemoteGatewayService {
         if (body['customRules'] is Map) {
           final map = (body['customRules'] as Map).map((k, v) => MapEntry(k.toString(), v.toString()));
           await settings.setProxyCustomRules(map);
+        }
+        if (body['iccid'] is String && body.containsKey('node')) {
+          final nodeVal = body['node'];
+          if (nodeVal != null && nodeVal is! String) {
+            throw const RemoteGatewayException('invalid_config');
+          }
+          await settings.setProxyNodeForIccid(
+            body['iccid'] as String,
+            nodeVal,
+          );
         }
         _proxyLinkage.updateConfig(
           controllerUrl: settings.proxyControllerUrl,
@@ -2441,6 +2580,53 @@ class RemoteGatewayService {
             ...await locationStatus(),
           },
         );
+      } else if (request.method == 'POST' && path == '/api/v1/location/config') {
+        final body = await _readJsonBody(request);
+        final settings = AppSettings();
+        if (body.containsKey('linkageEnabled')) {
+          final value = body['linkageEnabled'];
+          if (value is! bool) {
+            throw const RemoteGatewayException('invalid_config');
+          }
+          await settings.setMockLocationLinkageEnabled(value);
+        }
+        if (body.containsKey('mode')) {
+          final value = body['mode'];
+          if (value is! String || (value != 'system' && value != 'shizuku')) {
+            throw const RemoteGatewayException('invalid_mode');
+          }
+          await settings.setMockLocationMode(value);
+        }
+        if (body.containsKey('autoRestore')) {
+          final value = body['autoRestore'];
+          if (value is! bool) {
+            throw const RemoteGatewayException('invalid_config');
+          }
+          await settings.setMockLocationAutoRestore(value);
+        }
+        if (body.containsKey('customRules')) {
+          final value = body['customRules'];
+          if (value is! Map) {
+            throw const RemoteGatewayException('invalid_config');
+          }
+          final map = value.map((k, v) => MapEntry(k.toString(), v.toString()));
+          await settings.setMockLocationCustomRules(map);
+        }
+        if (body.containsKey('iccid') || body.containsKey('rule')) {
+          final iccid = body['iccid'];
+          final rule = body['rule'];
+          if (iccid is! String || iccid.trim().isEmpty) {
+            throw const RemoteGatewayException('invalid_config');
+          }
+          if (rule != null && rule is! String) {
+            throw const RemoteGatewayException('invalid_config');
+          }
+          await settings.setMockLocationForIccid(iccid.trim(), rule);
+        }
+        await _writeJson(request.response, HttpStatus.ok, {
+          'status': 'saved',
+          ...await locationStatus(),
+        });
       } else if (request.method == 'DELETE' && path == '/api/v1/location') {
         final ok = await stopMockLocation();
         await _writeJson(request.response, HttpStatus.ok, {
@@ -2616,9 +2802,91 @@ class RemoteGatewayService {
           'status': 'cleared',
           ...updated.barkToJson(),
         });
+      } else if (request.method == 'DELETE' && path == '/api/v1/sms/history') {
+        var id = request.uri.queryParameters['id'];
+        var all = request.uri.queryParameters['all'] == '1' ||
+            request.uri.queryParameters['all'] == 'true';
+        if ((id == null || id.trim().isEmpty) && !all) {
+          final body = await _readJsonBody(request).catchError(
+            (_) => <String, Object?>{},
+          );
+          if (body['id'] is String) id = body['id'] as String;
+          if (body['all'] == true) all = true;
+        }
+        if (id != null && id.trim().isNotEmpty) {
+          final cleanId = id.trim();
+          await _smsRelay.deleteHistoryItem(cleanId);
+          await _writeJson(request.response, HttpStatus.ok, {
+            'status': 'deleted',
+            'id': cleanId,
+          });
+        } else if (all) {
+          await _smsRelay.clearHistory();
+          await _writeJson(request.response, HttpStatus.ok, {
+            'status': 'cleared',
+          });
+        } else {
+          throw const RemoteGatewayException('id_or_all_required');
+        }
+      } else if (request.method == 'GET' && path == '/api/v1/relay') {
+        final cfg = await _smsRelay.loadConfiguration();
+        await _writeJson(request.response, HttpStatus.ok, {
+          'mode': cfg.mode,
+          'enabled': cfg.enabled,
+          'endpoint': cfg.endpoint,
+          'webhookEndpoint': cfg.webhookEndpoint,
+          'telegramChatIdMasked': _maskIdentifier(cfg.telegramChatId),
+          'cfChannelIdMasked': _maskIdentifier(cfg.cfChannelId),
+          'tokenConfigured': cfg.tokenConfigured,
+          'webhookTokenConfigured': cfg.webhookTokenConfigured,
+          'telegramTokenConfigured': cfg.telegramTokenConfigured,
+          'cfTokenConfigured': cfg.cfTokenConfigured,
+          'lastDeliveryAtMillis': cfg.lastDeliveryAtMillis,
+          'lastDeliveryError': cfg.lastDeliveryError,
+          'hasSmsPermission': cfg.hasSmsPermission,
+          'hasCallPermission': cfg.hasCallPermission,
+          'gatewayAvailable': cfg.gatewayAvailable,
+        });
+      } else if (request.method == 'POST' && path == '/api/v1/relay/test') {
+        final body = await _readJsonBody(request).catchError(
+          (_) => <String, Object?>{},
+        );
+        final current = await _smsRelay.loadConfiguration();
+        final requestedMode = body['mode'];
+        if (requestedMode != null && requestedMode is! String) {
+          throw const RemoteGatewayException('invalid_mode');
+        }
+        final targetMode =
+            (requestedMode is String && requestedMode.trim().isNotEmpty)
+                ? requestedMode.trim()
+                : current.mode;
+        try {
+          switch (targetMode) {
+            case SmsRelayMode.telegram:
+              await _smsRelay.testTelegram();
+            case SmsRelayMode.cfWorker:
+              await _smsRelay.testCfWorker();
+            case SmsRelayMode.webhook:
+              await _smsRelay.testWebhook();
+            default:
+              throw const RemoteGatewayException('invalid_mode');
+          }
+        } on PlatformException catch (error) {
+          throw RemoteGatewayException(error.code);
+        }
+        await _writeJson(request.response, HttpStatus.ok, {
+          'success': true,
+          'mode': targetMode,
+        });
       } else if (request.method == 'GET' && path == '/api/v1/logs') {
         await _writeJson(request.response, HttpStatus.ok, {
           'failures': _recentFailures,
+        });
+      } else if (request.method == 'DELETE' && path == '/api/v1/logs') {
+        _recentFailures.clear();
+        await _writeJson(request.response, HttpStatus.ok, {
+          'status': 'cleared',
+          'failures': const <Map<String, Object?>>[],
         });
       } else {
         await _writeJson(request.response, HttpStatus.notFound, {'error': 'not_found'});
@@ -4534,13 +4802,41 @@ class RemoteGatewayService {
     }
   }
 
-  Map<String, Object?> _profileJson(RemoteProfileEntry profile) => {
+  static String? _maskIdentifier(String? value) {
+    if (value == null || value.isEmpty) return null;
+    if (value.length <= 8) return value;
+    return '${value.substring(0, 6)}…${value.substring(value.length - 4)}';
+  }
+
+  Future<Map<String, Object?>> _vowifiJson() async {
+    final status = await _profiles.vowifiStatus();
+    return {
+      'available': status?.available ?? false,
+      'enabled': status?.enabled ?? false,
+      'mode': status?.mode.value,
+      'roamingEnabled': status?.roamingEnabled ?? false,
+      'roamingMode': status?.roamingMode.value,
+      'error': status?.error,
+    };
+  }
+
+  Map<String, Object?> _profileJson(
+    RemoteProfileEntry profile, {
+    bool isDefault = false,
+    String? proxyNode,
+    String? locationRule,
+  }) => {
+    'iccid': profile.iccid,
     'alias': profile.alias,
     'enabled': profile.enabled,
+    'isDefault': isDefault,
     'iccidSuffix': _suffix(profile.iccid),
     'iccidPrefix': profile.iccid.length >= 6
         ? profile.iccid.substring(0, 6)
         : profile.iccid,
+    if (proxyNode != null && proxyNode.isNotEmpty) 'proxyNode': proxyNode,
+    if (locationRule != null && locationRule.isNotEmpty)
+      'locationRule': locationRule,
   };
 
   /// One round trip for the web console: everything a dashboard repaint needs,
@@ -4553,6 +4849,12 @@ class RemoteGatewayService {
     final readers = await listReaders().catchError(
       (Object _) => const <Map<String, Object?>>[],
     );
+    final keepAliveRules = await listKeepAliveRules().catchError(
+      (Object _) => const <Map<String, Object?>>[],
+    );
+    final vowifi = await _vowifiJson().catchError(
+      (Object _) => const <String, Object?>{'available': false, 'enabled': false},
+    );
     final history = await _smsRelay.loadHistory().catchError(
       (Object _) => const <SmsHistoryEntry>[],
     );
@@ -4564,11 +4866,17 @@ class RemoteGatewayService {
       'status': statusMap,
       'readers': readers,
       'profiles': profiles,
+      'keepAliveRules': keepAliveRules,
+      'vowifi': vowifi,
       'messages': sortedHistory.take(20).map((entry) => {
+            'id': entry.id,
             'sender': entry.sender,
             'body': entry.body,
             if (entry.otp != null) 'otp': entry.otp,
+            'slotIndex': entry.slotIndex,
+            'carrierName': entry.carrierName,
             'receivedAtMillis': entry.receivedAtMillis,
+            'mode': entry.mode,
             'delivered': entry.delivered,
             if (entry.errorCode != null) 'errorCode': entry.errorCode,
           }).toList(growable: false),
@@ -4603,413 +4911,31 @@ class RemoteGatewayService {
   }
 
 
-  static const String _dashboardHtml = r'''<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0f1216">
-<title>eSIM-Matrix Web Console</title>
-<style>
-:root{color-scheme:dark;--bg:#0f1216;--panel:#171b22;--panel2:#1e232c;--fg:#e9eef7;--muted:#98a2b3;--border:#2a303b;--accent:#7aa2ff;--ok:#3ddc97;--warn:#ffb84d;--err:#ff6b6b;--radius:16px}
-*{box-sizing:border-box}
-body{margin:0;background:radial-gradient(120% 90% at 50% -10%,#1b2230 0%,var(--bg) 55%) no-repeat;background-color:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
-main{max-width:1080px;margin:0 auto;padding:20px 16px 64px}
-header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:18px}
-.logo{font-size:1.2rem;font-weight:650;letter-spacing:.4px}
-.logo i{color:var(--accent);font-style:normal}
-.pill{font-size:.72rem;padding:4px 10px;border-radius:999px;border:1px solid var(--border);background:var(--panel);color:var(--muted);white-space:nowrap}
-.pill.ok{color:var(--ok);border-color:rgba(61,220,151,.35);background:rgba(61,220,151,.08)}
-.pill.bad{color:var(--err);border-color:rgba(255,107,107,.32);background:rgba(255,107,107,.08)}
-.pill.warn{color:var(--warn);border-color:rgba(255,184,77,.32);background:rgba(255,184,77,.08)}
-.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
-.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--border);border-radius:var(--radius);padding:16px}
-.card h2{margin:0 0 12px;font-size:.76rem;font-weight:600;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}
-.kv{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px dashed rgba(255,255,255,.06);font-size:.9rem}
-.kv:last-child{border-bottom:0}
-.kv span:first-child{color:var(--muted)}
-.kv b{font-weight:600;text-align:right}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem}
-button{font:inherit;font-size:.84rem;border-radius:10px;border:1px solid var(--border);background:var(--panel2);color:var(--fg);padding:8px 12px;cursor:pointer;transition:border-color .15s,color .15s}
-button:hover:not(:disabled){border-color:var(--accent);color:#cddcff}
-button.primary{background:rgba(122,162,255,.14);border-color:rgba(122,162,255,.45);color:#cddcff}
-button.danger{background:rgba(255,107,107,.1);border-color:rgba(255,107,107,.32);color:#ffc7c7}
-button:disabled{opacity:.45;cursor:not-allowed}
-input,select{font:inherit;font-size:.9rem;width:100%;border-radius:10px;border:1px solid var(--border);background:#12161c;color:var(--fg);padding:9px 11px}
-label{display:block;font-size:.76rem;color:var(--muted);margin:10px 0 6px}
-.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
-.signal{display:inline-flex;align-items:flex-end;gap:2px;height:13px}
-.signal i{width:3px;border-radius:1px;background:var(--border)}
-.signal i.on{background:var(--ok)}
-.big{font-size:1.45rem;font-weight:650;letter-spacing:.3px}
-.profile{display:flex;align-items:center;gap:12px;padding:12px;border:1px solid var(--border);border-radius:13px;background:#12161c;margin-bottom:10px}
-.profile:last-child{margin-bottom:0}
-.profile.active{border-color:rgba(61,220,151,.45);box-shadow:inset 0 0 0 1px rgba(61,220,151,.14)}
-.profile .flag{font-size:1.5rem;line-height:1}
-.profile .meta{flex:1;min-width:0}
-.profile .meta div{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.profile .meta small{color:var(--muted);font-size:.74rem}
-.profile .acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
-.msg{padding:11px;border-radius:11px;background:#12161c;border:1px solid var(--border);margin-bottom:9px}
-.msg .top{display:flex;justify-content:space-between;gap:8px;font-size:.74rem;color:var(--muted);margin-bottom:5px}
-.msg .body{font-size:.87rem;overflow-wrap:anywhere;white-space:pre-wrap}
-.otp{display:inline-block;font-family:ui-monospace,monospace;font-size:.98rem;letter-spacing:.14em;color:#c8f7dd;background:rgba(61,220,151,.12);border:1px solid rgba(61,220,151,.35);border-radius:8px;padding:1px 8px;cursor:pointer}
-.toast{position:fixed;left:50%;bottom:22px;transform:translate(-50%,20px);background:#20262f;border:1px solid var(--border);border-radius:12px;padding:10px 16px;font-size:.84rem;opacity:0;pointer-events:none;transition:.25s;z-index:9;max-width:92vw}
-.toast.show{opacity:1;transform:translate(-50%,0)}
-.toast.err{border-color:rgba(255,107,107,.5);color:#ffd2d2}
-.hide{display:none!important}
-.muted{color:var(--muted);font-size:.82rem}
-</style>
-</head>
-<body>
-<main>
-<header>
-  <div class="logo">eSIM<i>·</i>Matrix</div>
-  <span id="gwPill" class="pill">连接中…</span>
-  <span id="guardPill" class="pill hide">流量卫士</span>
-  <span id="barkPill" class="pill hide">Bark</span>
-  <span id="proxyPill" class="pill hide">代理</span>
-  <span id="locPill" class="pill hide">定位</span>
-  <span style="flex:1"></span>
-  <button id="refresh">刷新</button>
-</header>
+  static String? _cachedConsoleHtml;
+  static String? _cachedJsQr;
 
-<div id="login" class="card">
-  <h2>API Token</h2>
-  <input id="token" type="password" placeholder="Bearer token" autocomplete="off">
-  <div class="row"><button class="primary" id="loginBtn">进入控制台</button></div>
-  <p class="muted" style="margin:10px 0 0">令牌仅保存在当前标签页的 sessionStorage 中。</p>
-</div>
-
-<div id="app" class="hide">
-  <div class="grid">
-    <div class="card"><h2>当前会话</h2><div id="sessionBox"></div></div>
-    <div class="card"><h2>基带与设备</h2><div id="deviceBox"></div></div>
-    <div class="card"><h2>流量卫士</h2><div id="guardBox"></div></div>
-    <div class="card"><h2>Bark 推送</h2><div id="barkBox"></div></div>
-    <div class="card"><h2>代理联动</h2><div id="proxyBox"></div></div>
-    <div class="card"><h2>虚拟定位</h2><div id="locationBox"></div></div>
-  </div>
-
-  <div class="card" style="margin-top:14px">
-    <h2>Profile 矩阵</h2>
-    <div id="profilesBox"></div>
-  </div>
-
-  <div class="grid" style="margin-top:14px">
-    <div class="card"><h2>短信与验证码</h2><div id="smsBox"></div></div>
-    <div class="card"><h2>高级操作</h2><div id="advancedBox"></div></div>
-  </div>
-</div>
-<div id="toast" class="toast"></div>
-</main>
-<script>
-const $=(s,r=document)=>r.querySelector(s);
-const FLAG={US:'🇺🇸',HK:'🇭🇰',TW:'🇹🇼',JP:'🇯🇵',SG:'🇸🇬',GB:'🇬🇧',EE:'🇪🇪',DE:'🇩🇪',CA:'🇨🇦',AU:'🇦🇺',FR:'🇫🇷',KR:'🇰🇷',NL:'🇳🇱',TH:'🇹🇭',MY:'🇲🇾',PH:'🇵🇭',VN:'🇻🇳',CN:'🇨🇳',IN:'🇮🇳',TR:'🇹🇷',BR:'🇧🇷',RU:'🇷🇺'};
-const KEYWORDS=[[/(?:^|[^a-z])(us|usa|america)(?:[^a-z]|$)|美国|美卡|saily|t-mobile|verizon|at&t|洛杉矶|硅谷|纽约/i,'US'],[/hong\s*kong|香港|港卡|csl|clubsim|(?<![a-z])hk(?![a-z])/i,'HK'],[/taiwan|台湾|中華|中华|(?<![a-z])tw(?![a-z])/i,'TW'],[/japan|日本|docomo|softbank|(?<![a-z])jp(?![a-z])/i,'JP'],[/singapore|新加坡|(?<![a-z])sg(?![a-z])/i,'SG'],[/estonia|爱沙尼亚|elisa|(?<![a-z])ee(?![a-z])/i,'EE'],[/united\s*kingdom|britain|英国|giffgaff|vodafone|(?<![a-z])(uk|gb)(?![a-z])/i,'GB'],[/germany|德国|telekom|(?<![a-z])de(?![a-z])/i,'DE'],[/canada|加拿大|(?<![a-z])ca(?![a-z])/i,'CA'],[/australia|澳洲|澳大利亚|(?<![a-z])au(?![a-z])/i,'AU'],[/france|法国|(?<![a-z])fr(?![a-z])/i,'FR'],[/korea|韩国|(?<![a-z])kr(?![a-z])/i,'KR'],[/netherlands|荷兰|(?<![a-z])nl(?![a-z])/i,'NL'],[/thailand|泰国|(?<![a-z])th(?![a-z])/i,'TH'],[/malaysia|马来|(?<![a-z])my(?![a-z])/i,'MY'],[/philippines|菲律宾|(?<![a-z])ph(?![a-z])/i,'PH'],[/vietnam|越南|(?<![a-z])vn(?![a-z])/i,'VN'],[/中国|china|(?<![a-z])cn(?![a-z])/i,'CN']];
-const PREFIX={'204':'NL','208':'FR','214':'ES','222':'IT','228':'CH','232':'AT','234':'GB','235':'GB','238':'DK','240':'SE','242':'NO','244':'FI','248':'EE','250':'RU','255':'UA','262':'DE','268':'PT','272':'IE','274':'IS','276':'AL','278':'MT','280':'CY','282':'GE','286':'TR','302':'CA','310':'US','311':'US','312':'US','313':'US','314':'US','315':'US','316':'US','334':'MX','404':'IN','405':'IN','406':'IN','410':'PK','413':'LK','414':'MM','415':'LB','416':'JO','417':'SY','418':'IQ','419':'KW','420':'SA','421':'YE','422':'OM','424':'AE','425':'IL','426':'BH','427':'QA','428':'MN','429':'NP','430':'AE','431':'AE','432':'IR','440':'JP','441':'JP','450':'KR','452':'VN','454':'HK','455':'MO','456':'KH','457':'LA','460':'CN','461':'CN','466':'TW','467':'KP','470':'BD','472':'MV','502':'MY','505':'AU','510':'ID','514':'TL','515':'PH','520':'TH','525':'SG','528':'BN','530':'NZ','536':'NR','537':'PG','539':'TO','540':'SB','541':'VU','542':'FJ','544':'AS','546':'NC','547':'PF','548':'CK','549':'WS','550':'FM','551':'MH','552':'PW','553':'TV','555':'NU','602':'EG','603':'DZ','604':'MA','605':'TN','606':'LY','607':'GM','608':'SN','609':'MR','610':'ML','611':'GN','612':'CI','613':'BF','614':'NE','615':'TG','616':'BJ','617':'MU','618':'LR','619':'SL','620':'GH','621':'NG','622':'TD','623':'CF','624':'CM','625':'CV','626':'ST','627':'GQ','628':'GA','629':'CG','630':'CD','631':'AO','632':'GW','633':'SC','634':'SD','635':'RW','636':'ET','637':'SO','638':'DJ','639':'KE','640':'TZ','641':'UG','642':'BI','643':'MZ','645':'ZM','646':'MG','647':'RE','648':'ZW','649':'NA','650':'MW','651':'LS','652':'BW','653':'SZ','654':'KM','655':'ZA','657':'ER','659':'SS','702':'BZ','704':'GT','706':'SV','708':'HN','710':'NI','712':'CR','714':'PA','716':'PE','722':'AR','724':'BR','730':'CL','732':'CO','734':'VE','736':'BO','738':'GY','740':'EC','742':'GF','744':'PY','746':'SR','748':'UY','750':'FK'};
-const S={token:sessionStorage.getItem('matrix_token')||sessionStorage.getItem('nexus_token')||'',data:null,timer:null,busy:false,proxyCfg:null,barkFormInit:false,barkFormDirty:false};
-const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-function toast(msg,isErr){const t=$('#toast');t.textContent=msg;t.className='toast show'+(isErr?' err':'');clearTimeout(t._h);t._h=setTimeout(()=>t.className='toast',2600)}
-async function api(path,method='GET',body){
-  const res=await fetch(path,{method,headers:{Authorization:'Bearer '+S.token,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
-  const text=await res.text();
-  let data={};try{data=text?JSON.parse(text):{}}catch(_){data={raw:text}}
-  if(!res.ok)throw new Error(data.error||('HTTP '+res.status));
-  return data;
-}
-function decodeFlag(s){const m=String(s||'').match(/[\u{1F1E6}-\u{1F1FF}]{2}/u);if(!m)return null;return[...m[0]].map(c=>String.fromCharCode(c.codePointAt(0)-0x1F1E6+65)).join('')}
-function countryOf(alias,prefix){
-  const flag=decodeFlag(alias);if(flag&&FLAG[flag])return flag;
-  if(prefix&&PREFIX[prefix])return PREFIX[prefix];
-  for(const[re,code]of KEYWORDS)if(re.test(alias||''))return code;
-  return null;
-}
-function flagOf(alias,prefix){const c=countryOf(alias,prefix);return c?(FLAG[c]||'🌐'):'🌐'}
-function signalBars(dbm){const n=dbm==null?0:dbm>=-70?4:dbm>=-85?3:dbm>=-100?2:dbm>=-110?1:0;return '<span class="signal">'+[3,6,9,12].map((h,i)=>'<i class="'+(i<n?'on':'')+'" style="height:'+h+'px"></i>').join('')+'</span>'}
-function fmtEpoch(ms){if(!ms)return '—';const d=new Date(ms);const p=n=>String(n).padStart(2,'0');return p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())}
-function fmtRemain(sec){if(sec==null)return null;const s=Math.max(0,sec|0);const m=Math.floor(s/60);return m+'分'+String(s%60).padStart(2,'0')+'秒'}
-
-function render(){
-  const d=S.data||{},st=d.status||{},session=st.session,network=st.network,device=st.device,card=st.card,proxy=st.proxy,guard=st.dataGuard,loc=st.location,bark=st.bark;
-  $('#gwPill').textContent=st.gateway==='running'?'网关运行中':'网关已停止';
-  $('#gwPill').className='pill '+(st.gateway==='running'?'ok':'bad');
-  if(guard){$('#guardPill').classList.remove('hide');$('#guardPill').textContent=guard.enabled?(guard.enforced?'流量卫士 · 已锁定':'流量卫士 · 待触发'):'流量卫士 · 关闭';$('#guardPill').className='pill '+(guard.enabled?(guard.enforced?'ok':'warn'):'')}
-  if(bark){$('#barkPill').classList.remove('hide');$('#barkPill').textContent='Bark · '+(bark.enabled?(bark.lastDeliveryError?'异常':'已开启'):'关闭');$('#barkPill').className='pill '+(bark.enabled?(bark.lastDeliveryError?'warn':'ok'):'')}
-  if(proxy){$('#proxyPill').classList.remove('hide');$('#proxyPill').textContent='代理 · '+(proxy.enabled?(proxy.currentNode||'已启用'):'关闭');$('#proxyPill').className='pill '+(proxy.enabled?'ok':'')}
-  if(loc){$('#locPill').classList.remove('hide');$('#locPill').textContent='定位 · '+(loc.injecting?(loc.label||'注入中'):'关闭');$('#locPill').className='pill '+(loc.injecting?'ok':'')}
-
-  // session
-  const sb=[];
-  if(session){
-    const stateText=session.state==='waiting_for_service'?'⏳ 基带搜网握手中':session.state==='ready'?'🟢 已就绪':'🔄 切换中';
-    sb.push('<div class="big">'+esc(session.target||'—')+'</div>');
-    sb.push('<div class="kv"><span>状态</span><b>'+stateText+'</b></div>');
-    if(session.returnTo)sb.push('<div class="kv"><span>回滚目标</span><b>'+esc(session.returnTo)+'</b></div>');
-    const rem=fmtRemain(session.remainingSeconds);
-    if(rem)sb.push('<div class="kv"><span>剩余时间</span><b>'+rem+' 后自动回主卡</b></div>');
-    else sb.push('<div class="kv"><span>会话模式</span><b>长驻生效</b></div>');
-  }else{
-    sb.push('<div class="big">常驻待机</div>');
-    sb.push('<div class="muted" style="margin-top:6px">当前无临时接码会话。</div>');
-  }
-  if(st.defaultProfile)sb.push('<div class="kv"><span>默认主卡</span><b>'+esc(st.defaultProfile)+'</b></div>');
-  if(st.keepAliveCount!=null)sb.push('<div class="kv"><span>保号任务</span><b>'+st.keepAliveCount+' 条</b></div>');
-  sb.push('<div class="row"><button data-act="back" class="primary">🏠 切回默认主卡</button><button data-act="default">📌 设当前为默认</button><button data-act="retry">🔄 补发未送达</button></div>');
-  $('#sessionBox').innerHTML=sb.join('');
-
-  // device
-  const db=[];
-  if(device&&device.batteryPercent!=null){
-    db.push('<div class="kv"><span>电量</span><b>'+device.batteryPercent+'% '+(device.charging?'⚡ 充电中':'⚠️ 未充电')+'</b></div>');
-    if(device.temperatureCelsius!=null)db.push('<div class="kv"><span>温度</span><b>'+Number(device.temperatureCelsius).toFixed(1)+' °C</b></div>');
-    if(device.networkType)db.push('<div class="kv"><span>网络类型</span><b>'+esc(device.networkType)+'</b></div>');
-  }
-  if(network){
-    db.push('<div class="kv"><span>SIM 槽位</span><b>SIM '+(network.slot||'?')+'</b></div>');
-    db.push('<div class="kv"><span>注册状态</span><b>'+esc(network.registration||'—')+(network.roaming?' · 漫游':'')+'</b></div>');
-    if(network.carrier)db.push('<div class="kv"><span>运营商</span><b>'+esc(network.carrier)+'</b></div>');
-    if(network.signalDbm!=null)db.push('<div class="kv"><span>信号</span><b>'+signalBars(network.signalDbm)+' '+network.signalDbm+' dBm</b></div>');
-  }else{
-    db.push('<div class="muted">暂无活动订阅或正在搜网。</div>');
-  }
-  if(card&&card.eid)db.push('<div class="kv"><span>EID</span><b class="mono">'+esc(card.eid)+'</b></div>');
-  if(card&&card.freeNonVolatileMemoryBytes!=null)db.push('<div class="kv"><span>芯片剩余空间</span><b>'+(card.freeNonVolatileMemoryBytes/1024).toFixed(1)+' KB</b></div>');
-  if(st.selectedReader)db.push('<div class="kv"><span>读卡器</span><b>'+esc(st.selectedReader)+'</b></div>');
-  const readers=d.readers||[];
-  if(readers.length>1){
-    db.push('<div class="row">'+readers.map((r,i)=>'<button data-act="reader" data-reader="'+esc(r.id)+'" class="'+(r.selected?'primary':'')+'" '+(r.selected?'disabled':'')+'>'+(r.selected?'🟢 ':'🔀 ')+esc(r.name||('卡槽 '+(i+1)))+'</button>').join('')+'</div>');
-  }
-  $('#deviceBox').innerHTML=db.join('')||'<div class="muted">无数据</div>';
-
-  // guard
-  const gb=[];const caps=(d.dataGuard&&d.dataGuard.capabilities)||{};
-  if(guard){
-    gb.push('<div class="kv"><span>开关</span><b>'+(guard.enabled?'🟢 已启用':'⚪ 已关闭')+'</b></div>');
-    gb.push('<div class="kv"><span>本次会话强制</span><b>'+(guard.enforced?'🟢 移动数据已关闭':'⚪ 未强制')+'</b></div>');
-    gb.push('<div class="kv"><span>回滚时恢复</span><b>'+(guard.restoreOnRevert?'是':'否')+'</b></div>');
-  }
-  gb.push('<div class="kv"><span>MODIFY_PHONE_STATE</span><b>'+(caps.modifyPhoneState?'✔ 可用':'✘ 不可用')+'</b></div>');
-  gb.push('<div class="kv"><span>Root su</span><b>'+(caps.root?'✔ 可用':'✘ 不可用')+'</b></div>');
-  if(!caps.canEnforce)gb.push('<div class="muted" style="margin-top:8px;color:var(--warn)">当前构建无法自动关闭移动数据，请手动在系统设置中关闭数据漫游。</div>');
-  const subs=(d.dataGuard&&d.dataGuard.subscriptions)||[];
-  subs.forEach(s=>{gb.push('<div class="kv"><span>SIM '+(s.slotIndex+1)+' 数据</span><b>'+(s.dataEnabled==null?'未知':(s.dataEnabled?'🟢 开启':'⚪ 关闭'))+(s.roamingEnabled?' · 漫游开启':'')+'</b></div>')});
-  gb.push('<div class="row"><button data-act="guardToggle" class="'+(guard&&guard.enabled?'':'primary')+'">'+(guard&&guard.enabled?'关闭流量卫士':'启用流量卫士')+'</button><button data-act="guardApply" '+(caps.canEnforce?'':'disabled')+'>立即锁定当前卡</button></div>');
-  $('#guardBox').innerHTML=gb.join('');
-
-  // bark: refresh live status on every poll, preserve user form draft across blur/polls
-  const barkBoxEl=$('#barkBox');
-  if(barkBoxEl){
-    const bk=bark||{};
-    const bks=[];
-    bks.push('<div class="kv"><span>状态</span><b>'+(bk.enabled?'🟢 已开启':'⚪ 未开启')+(bk.keyConfigured?' · Key已保存':' · 未配Key')+'</b></div>');
-    if(bk.lastDeliveryError)bks.push('<div class="kv"><span>最近状态</span><b style="color:var(--err)">失败 ('+esc(bk.lastDeliveryError)+')</b></div>');
-    else if(bk.lastDeliveryAtMillis)bks.push('<div class="kv"><span>最近推送</span><b>'+fmtEpoch(bk.lastDeliveryAtMillis)+'</b></div>');
-    const missingPerms=[];
-    if(bk.pushSms!==false&&bk.hasSmsPermission===false)missingPerms.push('短信');
-    if(bk.pushCalls!==false&&bk.hasCallPermission===false)missingPerms.push('电话');
-    if(missingPerms.length)bks.push('<div class="muted" style="color:var(--warn)">需在手机端补授权限：'+esc(missingPerms.join(' / '))+'</div>');
-    if(!S.barkFormInit){
-      barkBoxEl.innerHTML='<div id="barkStatus"></div><div id="barkForm"></div>';
-      S.barkFormInit=true;
-      S.barkFormDirty=false;
-    }
-    const statusEl=$('#barkStatus');
-    if(statusEl)statusEl.innerHTML=bks.join('');
-    const formEl=$('#barkForm');
-    if(formEl&&!S.barkFormDirty){
-      const bkf=[];
-      bkf.push('<label for="bFullUrl">粘贴完整 Bark 链接一键导入（可选，自动拆分地址与 Key）</label><input id="bFullUrl" type="password" placeholder="https://bark.example.com/MyDeviceKey">');
-      bkf.push('<label for="bUrl">Bark 服务器基础地址（支持自建与子路径）</label><input id="bUrl" value="'+esc(bk.serverUrl||'https://api.day.app')+'" placeholder="https://api.day.app">');
-      bkf.push('<label for="bKey">Device Key（'+(bk.keyConfigured?'已加密保存，换服务器需重填':'必填，或使用上方完整链接导入')+'）</label><input id="bKey" type="password" placeholder="'+(bk.keyConfigured?'••••••':'Device Key')+'">');
-      bkf.push('<label for="bGroup">通知分组（可选）</label><input id="bGroup" value="'+esc(bk.group||'eSIM-Matrix')+'" placeholder="eSIM-Matrix">');
-      bkf.push('<div class="row" style="font-size:.82rem;color:var(--muted)">'+
-        '<label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input id="bEn" type="checkbox" style="width:auto"'+(bk.enabled?' checked':'')+'>启用</label>'+
-        '<label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input id="bSms" type="checkbox" style="width:auto"'+(bk.pushSms!==false?' checked':'')+'>短信</label>'+
-        '<label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input id="bCall" type="checkbox" style="width:auto"'+(bk.pushCalls!==false?' checked':'')+'>来电</label>'+
-        '<label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input id="bSw" type="checkbox" style="width:auto"'+(bk.pushSwitch!==false?' checked':'')+'>切卡</label>'+
-        '<label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input id="bBat" type="checkbox" style="width:auto"'+(bk.pushBattery!==false?' checked':'')+'>电量告警</label>'+
-        '</div>');
-      bkf.push('<div class="row"><button data-act="barkSave" class="primary">保存 Bark</button><button data-act="barkTest" '+(bk.keyConfigured?'':'disabled')+'>测试推送</button>'+(bk.keyConfigured?'<button data-act="barkClear" class="danger">清除</button>':'')+'</div>');
-      formEl.innerHTML=bkf.join('');
+  static Future<String> _loadWebAsset(
+    String assetPath,
+    String fallbackFilePath,
+  ) async {
+    try {
+      return await rootBundle.loadString(assetPath);
+    } catch (_) {
+      return await File(fallbackFilePath).readAsString();
     }
   }
 
-  // proxy
-  const pb=[];
-  if(proxy){
-    pb.push('<div class="kv"><span>联动状态</span><b>'+(proxy.enabled?'🟢 已启用':'⚪ 未启用')+'</b></div>');
-    pb.push('<div class="kv"><span>策略组</span><b>'+esc(proxy.targetGroup||'—')+'</b></div>');
-    pb.push('<div class="kv"><span>当前节点</span><b>'+esc(proxy.currentNode||'—')+'</b></div>');
-    if(proxy.snapshotNode)pb.push('<div class="kv"><span>切卡前快照</span><b>'+esc(proxy.snapshotNode)+'</b></div>');
-  }
-  const cfg=S.proxyCfg||{};
-  pb.push('<label for="pUrl">External Controller</label><input id="pUrl" value="'+esc(cfg.controllerUrl||proxy&&proxy.controllerUrl||'http://127.0.0.1:9090')+'">');
-  pb.push('<label for="pSecret">Secret（留空则不修改）</label><input id="pSecret" type="password" placeholder="••••••">');
-  pb.push('<label for="pGroup">Selector Group</label><input id="pGroup" value="'+esc(cfg.targetGroup||proxy&&proxy.targetGroup||'PROXY')+'">');
-  pb.push('<div class="row"><button data-act="proxySave" class="primary">保存并启用</button><button data-act="proxyTest">测试连接</button></div>');
-  $('#proxyBox').innerHTML=pb.join('');
+  static Future<String> _consoleHtml() async =>
+      _cachedConsoleHtml ??= await _loadWebAsset(
+        'assets/web/gateway_console.html',
+        'assets/web/gateway_console.html',
+      );
 
-  // location
-  const lb=[];
-  if(loc){
-    lb.push('<div class="kv"><span>注入状态</span><b>'+(loc.injecting?'🟢 正在注入':'⚪ 未注入')+'</b></div>');
-    if(loc.injecting&&loc.latitude!=null&&loc.longitude!=null){
-      lb.push('<div class="kv"><span>坐标</span><b class="mono">'+(+loc.latitude).toFixed(5)+', '+(+loc.longitude).toFixed(5)+'</b></div>');
-    }
-    if(loc.label)lb.push('<div class="kv"><span>地点</span><b>'+esc(loc.label)+'</b></div>');
-    const prov=(loc.providers&&loc.providers.length)?loc.providers.join(' / '):'无（未注册测试 Provider）';
-    lb.push('<div class="kv"><span>生效通道</span><b>'+esc(prov)+'</b></div>');
-    lb.push('<div class="kv"><span>权限</span><b>'+(loc.isMockApp?'系统 ✅':'系统 ❌')+' · '+(loc.isShizukuAvailable?'Shizuku ✅':'Shizuku ❌')+'</b></div>');
-    lb.push('<div class="kv"><span>切卡自动注入</span><b>'+(loc.linkageEnabled?'🟢 开':'⚪ 关')+'</b></div>');
-    lb.push('<div class="row"><button data-act="locStop" '+(loc.injecting?'':'disabled')+'>停止定位</button></div>');
-  }else{
-    lb.push('<div class="muted">暂无定位状态。</div>');
-  }
-  lb.push('<label for="locLat">纬度</label><input id="locLat" inputmode="decimal" placeholder="22.3193">');
-  lb.push('<label for="locLng">经度</label><input id="locLng" inputmode="decimal" placeholder="114.1694">');
-  lb.push('<label for="locName">地点名称（可选）</label><input id="locName" placeholder="香港尖沙咀">');
-  lb.push('<div class="row"><button data-act="locApply" class="primary">注入此坐标</button></div>');
-  $('#locationBox').innerHTML=lb.join('');
-
-  // profiles
-  const profiles=d.profiles||[];
-  $('#profilesBox').innerHTML=profiles.length?profiles.map((p,i)=>{
-    const flag=flagOf(p.alias,p.iccidPrefix);
-    return '<div class="profile'+(p.enabled?' active':'')+'"><div class="flag">'+flag+'</div><div class="meta"><div>'+esc(p.alias||('Profile '+(i+1)))+'</div><small class="mono">'+(p.iccidSuffix?('尾号 '+esc(p.iccidSuffix)):'')+(p.enabled?' · 当前激活':'')+'</small></div><div class="acts">'+
-      (p.enabled?'<button disabled>已激活</button>':'<button data-act="switch5" data-idx="'+(i+1)+'" class="primary">⏱️ 5分钟接码</button><button data-act="switchPerm" data-idx="'+(i+1)+'">常驻</button>')+
-      '<button data-act="kaNow" data-idx="'+(i+1)+'">⚡保号</button></div></div>';
-  }).join(''):'<div class="muted">卡内暂无 Profile。</div>';
-
-  // sms
-  const messages=d.messages||[];
-  $('#smsBox').innerHTML=messages.length?messages.map(m=>{
-    let body=esc(m.body);
-    if(m.otp)body=body.split(esc(m.otp)).join('<span class="otp" data-act="copyOtp" data-otp="'+esc(m.otp)+'">'+esc(m.otp)+'</span>');
-    return '<div class="msg"><div class="top"><span>'+esc(m.sender)+'</span><span>'+fmtEpoch(m.receivedAtMillis)+(m.delivered?' · 已转发':' · 待重试')+'</span></div><div class="body">'+body+'</div></div>';
-  }).join(''):'<div class="muted">暂无短信记录。</div>';
-
-  // advanced
-  const opts=profiles.map((p,i)=>'<option value="'+(i+1)+'">'+esc((p.alias||('Profile '+(i+1)))+' (尾号 '+(p.iccidSuffix||'?'))+'</option>').join('');
-  $('#advancedBox').innerHTML=
-    '<label for="aProfile">目标 Profile</label><select id="aProfile">'+opts+'</select>'+
-    '<label for="aAlias">新备注名（重命名）</label><input id="aAlias" placeholder="例如 Saily US">'+
-    '<div class="row"><button data-act="rename">✏️ 重命名</button><button data-act="kaSet">🛡️ 每90天保号</button><button data-act="deleteReq" class="danger">🗑️ 申请删除</button></div>'+
-    '<label for="aToken">删除确认令牌</label><input id="aToken" placeholder="由“申请删除”返回">'+
-    '<div class="row"><button data-act="deleteConfirm" class="danger">确认删除</button></div>'+
-    '<label for="aAc">激活码 LPA:1$…</label><input id="aAc" placeholder="LPA:1$smdp$matching-id">'+
-    '<label for="aCc">确认码（可选）</label><input id="aCc">'+
-    '<div class="row"><button data-act="download" class="primary">⬇️ 下载并启用</button><button data-act="reader">🔀 切换读卡器</button></div>';
-}
-
-async function refresh(quiet){
-  if(S.busy)return;S.busy=true;
-  try{
-    S.data=await api('/api/v1/dashboard');
-    $('#login').classList.add('hide');$('#app').classList.remove('hide');
-    render();
-  }catch(e){
-    if(!quiet)toast('刷新失败：'+e.message,true);
-    if(/401|unauthorized|invalid_token/i.test(e.message)){$('#login').classList.remove('hide');$('#app').classList.add('hide')}
-  }finally{S.busy=false}
-}
-
-document.addEventListener('click',async ev=>{
-  const btn=ev.target.closest('[data-act]');if(!btn)return;
-  const act=btn.dataset.act;
-  const idx=btn.dataset.idx;
-  const run=async(fn,okMsg)=>{btn.disabled=true;try{const r=await fn();toast(okMsg||'完成');await refresh(true);return r}catch(e){toast(e.message,true)}finally{btn.disabled=false}};
-  if(act==='back')return run(()=>api('/api/v1/back','POST',{}),'已切回默认主卡');
-  if(act==='default')return run(()=>api('/api/v1/default','POST',{}),'已设为默认主卡');
-  if(act==='retry')return run(()=>api('/api/v1/sms/retry','POST',{}),'已触发补发');
-  if(act==='switch5')return run(()=>api('/api/v1/switch','POST',{profile:String(idx),temporaryMinutes:5}),'已开始切卡（5分钟后回滚）');
-  if(act==='switchPerm')return run(()=>api('/api/v1/switch','POST',{profile:String(idx)}),'已开始常驻切卡');
-  if(act==='kaNow')return run(()=>api('/api/v1/keepalive','POST',{profile:String(idx),runNow:true}),'保号任务已启动');
-  if(act==='kaSet')return run(()=>api('/api/v1/keepalive','POST',{profile:$('#aProfile').value,intervalDays:90}),'已设定 90 天保号');
-  if(act==='rename')return run(()=>api('/api/v1/rename','POST',{profile:$('#aProfile').value,alias:$('#aAlias').value}),'已重命名');
-  if(act==='deleteReq')return run(async()=>{const r=await api('/api/v1/delete/request','POST',{profile:$('#aProfile').value});$('#aToken').value=r.token||'';return r},'删除令牌已生成');
-  if(act==='deleteConfirm')return run(()=>api('/api/v1/delete/confirm','POST',{token:$('#aToken').value}),'已删除');
-  if(act==='download')return run(()=>api('/api/v1/download','POST',{activationCode:$('#aAc').value,confirmationCode:$('#aCc').value||undefined}),'下载已开始');
-  if(act==='reader'){
-    let target=btn.dataset.reader;
-    if(!target){
-      const list=(S.data&&S.data.readers)||[];
-      const next=list.find(r=>!r.selected);
-      target=next?next.id:'2';
-    }
-    return run(()=>api('/api/v1/reader','POST',{reader:target}),'已切换读卡器/卡槽');
-  }
-  if(act==='guardToggle')return run(()=>api('/api/v1/dataguard','POST',{enabled:!(S.data&&S.data.status&&S.data.status.dataGuard&&S.data.status.dataGuard.enabled)}),'流量卫士已更新');
-  if(act==='guardApply')return run(()=>api('/api/v1/dataguard/apply','POST',{}),'已锁定当前卡数据');
-  if(act==='barkSave')return run(async()=>{
-    const fullUrl=$('#bFullUrl').value.trim();
-    const manualKey=$('#bKey').value.trim();
-    if(fullUrl&&manualKey)throw new Error('完整链接导入与手动填写 Device Key 不能同时使用');
-    const body={
-      enabled:$('#bEn').checked,
-      group:$('#bGroup').value.trim(),
-      pushSms:$('#bSms').checked,
-      pushCalls:$('#bCall').checked,
-      pushSwitch:$('#bSw').checked,
-      pushBattery:$('#bBat').checked
-    };
-    if(fullUrl){
-      body.fullUrl=fullUrl;
-    }else{
-      body.serverUrl=$('#bUrl').value.trim();
-      if(manualKey)body.deviceKey=manualKey;
-    }
-    const r=await api('/api/v1/bark','POST',body);
-    S.barkFormDirty=false;
-    return r;
-  },'Bark 配置已保存');
-  if(act==='barkTest')return run(()=>api('/api/v1/bark/test','POST',{}),'Bark 测试推送已发出');
-  if(act==='barkClear')return run(async()=>{const r=await api('/api/v1/bark','DELETE',{});S.barkFormDirty=false;return r;},'Bark 配置已清除');
-  if(act==='proxyTest')return run(async()=>{const r=await api('/api/v1/proxy/test','POST',{controllerUrl:$('#pUrl').value,secret:$('#pSecret').value||undefined});toast(r.alive?('连接成功 · '+(r.version||'ok')):('连接失败 · '+(r.error||'')),!r.alive);return r});
-  if(act==='proxySave')return run(async()=>{
-    const body={enabled:true,controllerUrl:$('#pUrl').value,targetGroup:$('#pGroup').value};
-    if($('#pSecret').value)body.secret=$('#pSecret').value;
-    await api('/api/v1/proxy/config','POST',body);S.proxyCfg=body;return body;
-  },'代理联动已保存并启用');
-  if(act==='locApply')return (async()=>{
-    const lat=parseFloat($('#locLat').value),lng=parseFloat($('#locLng').value);
-    if(!isFinite(lat)||!isFinite(lng)){toast('请填写有效的经纬度',true);return}
-    btn.disabled=true;
-    try{
-      const r=await api('/api/v1/location','POST',{latitude:lat,longitude:lng,label:$('#locName').value||undefined});
-      toast(r.success?'已注入虚拟定位':'注入失败：请检查模拟位置权限',!r.success);
-      await refresh(true);
-    }catch(e){toast(e.message,true)}finally{btn.disabled=false}
-  })();
-  if(act==='locStop')return run(()=>api('/api/v1/location','DELETE',{}),'已停止虚拟定位');
-  if(act==='copyOtp'){
-    const otp=btn.dataset.otp||'';
-    try{await navigator.clipboard.writeText(otp);toast('验证码 '+otp+' 已复制')}catch(_){toast('验证码：'+otp)}
-    return;
-  }
-});
-
-$('#loginBtn').onclick=async()=>{
-  S.token=$('#token').value.trim();sessionStorage.setItem('matrix_token',S.token);
-  await refresh();
-  if(!$('#app').classList.contains('hide')){startTimer();toast('已连接')}
-};
-$('#token').addEventListener('keydown',e=>{if(e.key==='Enter')$('#loginBtn').click()});
-$('#refresh').onclick=()=>refresh();
-document.addEventListener('input',ev=>{if($('#barkForm')&&$('#barkForm').contains(ev.target))S.barkFormDirty=true});
-document.addEventListener('change',ev=>{if($('#barkForm')&&$('#barkForm').contains(ev.target))S.barkFormDirty=true});
-
-function startTimer(){
-  if(S.timer)clearInterval(S.timer);
-  S.timer=setInterval(()=>{if(!document.hidden)refresh(true)},8000);
-}
-(async()=>{
-  if(!S.token){$('#login').classList.remove('hide');return}
-  await refresh();
-  if(!$('#app').classList.contains('hide'))startTimer();
-})();
-</script>
-</body></html>''';
+  static Future<String> _jsQrScript() async =>
+      _cachedJsQr ??= await _loadWebAsset(
+        'assets/web/jsqr.js',
+        'assets/web/jsqr.js',
+      );
 }
 
 class _RemoteDefault {
