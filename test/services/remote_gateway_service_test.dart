@@ -626,6 +626,8 @@ void main() {
       );
 
       // Manual revert failure also fires a Bark switch failure alert
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('remote_gateway.last_switch.v1');
       await service.switchProfile('8901000000000000002');
       mockProfiles.failNextEnable = true;
       await expectLater(service.revertProfile(), throwsA(isA<StateError>()));
