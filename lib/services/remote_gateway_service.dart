@@ -742,7 +742,7 @@ class RemoteGatewayService {
     }
 
     var savedDefault = await _loadDefault();
-    if (savedDefault == null) {
+    if (savedDefault == null || savedDefault.readerId != readerId) {
       final current = active.single;
       savedDefault = _RemoteDefault(
         iccid: current.iccid,
@@ -750,9 +750,6 @@ class RemoteGatewayService {
         readerId: readerId,
       );
       await _saveDefault(savedDefault);
-    }
-    if (savedDefault.readerId != readerId) {
-      throw const RemoteGatewayException('default_profile_reader_mismatch');
     }
 
     final target = _resolveProfileSelector(profiles, selector);

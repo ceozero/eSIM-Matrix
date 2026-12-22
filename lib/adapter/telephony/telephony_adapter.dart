@@ -79,9 +79,8 @@ class TelephonyAdapter extends BaseAdapter {
             label += "|No SIM Card";
           }
 
-          // Use a machine-readable string that we can parse back in connect()
-          final cardId = slot['cardId']?.toString() ?? "";
-          final id = "$label|telephony:$slotIndex:$portIndex:$cardId";
+          // Use a stable slot+port ID (excluding volatile Android cardId that changes on profile switch)
+          final id = "$label|telephony:$slotIndex:$portIndex";
           readers.add(Reader(id: id, name: label, source: this));
         }
       }
