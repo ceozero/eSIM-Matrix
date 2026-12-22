@@ -16,7 +16,7 @@ flutter pub get --enforce-lockfile
 cargo fetch --locked --manifest-path rust/Cargo.toml
 args=(--release --flavor "$1" --target lib/main.dart --no-pub --dart-define=GM_PSK_URL=https://key.9esim.com/psk)
 if [ "$1" = privileged ]; then
-    args+=(--target-platform android-arm64 --dart-define=PRIVILEGED_BUILD=true --dart-define=APP_VARIANT=community-rooted)
+    args+=(--target-platform android-arm64 --dart-define=PRIVILEGED_BUILD=true --dart-define=APP_VARIANT=community-rooted --dart-define=APP_DISPLAY_NAME="eSIM-Matrix Rooted")
 else
     args+=(--dart-define=APP_VARIANT=community)
 fi

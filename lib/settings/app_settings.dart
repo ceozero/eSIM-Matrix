@@ -156,7 +156,7 @@ class AppSettings extends ChangeNotifier {
     if (v == 'esim9') return '9eSIM';
     if (v == 'nexus' || v == 'm' || v == 'matrix') return 'eSIM-Matrix';
     if (v == 'community') return 'NekokoLPA 2 Community';
-    if (v == 'community-rooted') return 'NekokoLPA 2 Community Rooted';
+    if (v == 'community-rooted') return 'eSIM-Matrix Rooted';
     return 'eSIM-Matrix';
   }
 
