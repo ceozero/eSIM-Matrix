@@ -1858,10 +1858,31 @@ class RemoteGatewayService {
     // _serverAddress holds the textual form; comparing an InternetAddress to it
     // never matched, so the listener was torn down and rebound every refresh.
     if (address?.address == _serverAddress && _server != null) return;
-    await _server?.close(force: true);
-    _server = null;
-    _serverAddress = null;
+    if (!isTestProcess &&
+        _bindAddressOverride == null &&
+        _loopbackServer == null &&
+        _server != null &&
+        _serverAddress == InternetAddress.loopbackIPv4.address &&
+        address != null &&
+        address.address != InternetAddress.loopbackIPv4.address) {
+      // Keep the existing 127.0.0.1:8787 socket as _loopbackServer when LAN/Tailscale returns.
+      _loopbackServer = _server;
+      _server = null;
+      _serverAddress = null;
+    } else {
+      await _server?.close(force: true);
+      _server = null;
+      _serverAddress = null;
+    }
     if (address == null) return;
+    if (address.address == InternetAddress.loopbackIPv4.address &&
+        _loopbackServer != null) {
+      // Promote existing loopback socket instead of failing with EADDRINUSE on 127.0.0.1:8787.
+      _server = _loopbackServer;
+      _loopbackServer = null;
+      _serverAddress = address.address;
+      return;
+    }
     try {
       final server = await HttpServer.bind(address, port, shared: false);
       _server = server;

@@ -542,12 +542,26 @@ class ProfileManager {
 
             try {
               commandSubmitted = true;
-              final responseData = await transmitLogicalApdu(
-                channel,
-                requestData,
-              );
-              final resp = EnableProfileResponse.decode(responseData);
-              _logAsn1Response(resp);
+              EnableProfileResponse resp;
+              int catBusyRetries = 0;
+              while (true) {
+                final responseData = await transmitLogicalApdu(
+                  channel,
+                  requestData,
+                );
+                resp = EnableProfileResponse.decode(responseData);
+                _logAsn1Response(resp);
+                if (resp.enableResult == EnableProfileResponse_enableResult.catBusy &&
+                    catBusyRetries < 3) {
+                  catBusyRetries++;
+                  _log.info(
+                    'enableProfile: eUICC reported catBusy, retrying ($catBusyRetries/3) in 2s...',
+                  );
+                  await Future.delayed(const Duration(seconds: 2));
+                  continue;
+                }
+                break;
+              }
               if (resp.enableResult == null) {
                 throw Exception('ENABLE_FAILED:missingResult');
               }

@@ -105,10 +105,11 @@ class CellularDataGuardianPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
         val hasModifyPhoneState = context?.checkSelfPermission(
             "android.permission.MODIFY_PHONE_STATE",
         ) == PackageManager.PERMISSION_GRANTED
+        val suBinary = resolveSuBinary()
         val hasRoot = runCatching {
-            listOf("/system/bin/su", "/system/xbin/su", "/sbin/su").any { java.io.File(it).exists() } ||
+            suBinary != "su" ||
                 runCatching {
-                    ProcessBuilder("su", "-c", "true")
+                    ProcessBuilder(suBinary, "-c", "true")
                         .redirectErrorStream(true)
                         .start()
                         .apply { waitFor(SHELL_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
@@ -290,9 +291,19 @@ class CellularDataGuardianPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
         return null
     }
 
+    private fun resolveSuBinary(): String = runCatching {
+        listOf(
+            "/debug_ramdisk/su",
+            "/sbin/su",
+            "/system/bin/su",
+            "/system/xbin/su",
+            "/su/bin/su",
+        ).firstOrNull { java.io.File(it).exists() } ?: "su"
+    }.getOrDefault("su")
+
     private fun runShell(command: String): Boolean = runCatching {
         val args = if (command.startsWith("svc ")) {
-            arrayOf("su", "-c", command)
+            arrayOf(resolveSuBinary(), "-c", command)
         } else {
             arrayOf("sh", "-c", command)
         }

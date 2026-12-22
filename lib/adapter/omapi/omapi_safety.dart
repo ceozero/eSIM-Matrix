@@ -57,6 +57,9 @@ const Set<String> transientOmapiPlatformCodes = <String>{
 bool isTransientProfileSwitchError(Object error) {
   if (isOmapiSessionCorruptedError(error)) return false;
   final errorStr = error.toString();
+  if (errorStr.contains('catBusy')) {
+    return true;
+  }
   if (errorStr.contains('ENABLE_FAILED:') ||
       errorStr.contains('DISABLE_FAILED:')) {
     return false;

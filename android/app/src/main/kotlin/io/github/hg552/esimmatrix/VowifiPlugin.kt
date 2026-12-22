@@ -60,9 +60,19 @@ class VowifiPlugin :
             "wfc_ims_roaming_mode",
         )
 
+        private fun resolveSuBinary(): String = runCatching {
+            listOf(
+                "/debug_ramdisk/su",
+                "/sbin/su",
+                "/system/bin/su",
+                "/system/xbin/su",
+                "/su/bin/su",
+            ).firstOrNull { java.io.File(it).exists() } ?: "su"
+        }.getOrDefault("su")
+
         /** Runs a shell command as root. Returns (exitCode, combinedOutput). */
         internal fun runAsRoot(script: String): Pair<Int, String> = try {
-            val process = ProcessBuilder("su", "-c", script)
+            val process = ProcessBuilder(resolveSuBinary(), "-c", script)
                 .redirectErrorStream(true)
                 .start()
             val output = process.inputStream.bufferedReader().use { it.readText() }

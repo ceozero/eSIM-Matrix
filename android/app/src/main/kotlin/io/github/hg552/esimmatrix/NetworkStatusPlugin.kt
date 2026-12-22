@@ -51,6 +51,9 @@ class NetworkStatusPlugin :
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val regInfos = runCatching { serviceState.networkRegistrationInfoList }.getOrNull().orEmpty()
                 for (reg in regInfos) {
+                    if (reg.transportType != android.telephony.AccessNetworkConstants.TRANSPORT_TYPE_WWAN) {
+                        continue
+                    }
                     val domain = reg.domain
                     if ((domain == NetworkRegistrationInfo.DOMAIN_CS || domain == NetworkRegistrationInfo.DOMAIN_PS) &&
                         reg.isRegistered && !reg.isSearching
@@ -151,13 +154,19 @@ class NetworkStatusPlugin :
                                 })
                             }
                         }
-                        val hasRoot = runCatching {
-                            listOf("/system/bin/su", "/system/xbin/su", "/sbin/su").any { java.io.File(it).exists() }
-                        }.getOrDefault(false)
-                        if (hasRoot) {
+                        val suBinary = runCatching {
+                            listOf(
+                                "/debug_ramdisk/su",
+                                "/sbin/su",
+                                "/system/bin/su",
+                                "/system/xbin/su",
+                                "/su/bin/su",
+                            ).firstOrNull { java.io.File(it).exists() }
+                        }.getOrNull()
+                        if (suBinary != null) {
                             runCatching {
                                 val script = "cmd connectivity airplane-mode enable && sleep 1 && cmd connectivity airplane-mode disable"
-                                val p = ProcessBuilder("su", "-c", script)
+                                val p = ProcessBuilder(suBinary, "-c", script)
                                     .redirectErrorStream(true)
                                     .start()
                                 p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
