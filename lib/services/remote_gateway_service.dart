@@ -4221,6 +4221,9 @@ class RemoteGatewayService {
     final profiles = await listProfiles().catchError(
       (Object _) => const <Map<String, Object?>>[],
     );
+    final readers = await listReaders().catchError(
+      (Object _) => const <Map<String, Object?>>[],
+    );
     final history = await _smsRelay.loadHistory().catchError(
       (Object _) => const <SmsHistoryEntry>[],
     );
@@ -4230,6 +4233,7 @@ class RemoteGatewayService {
     final guardStates = await _dataGuard.status();
     return {
       'status': statusMap,
+      'readers': readers,
       'profiles': profiles,
       'messages': sortedHistory.take(20).map((entry) => {
             'sender': entry.sender,
@@ -4440,6 +4444,10 @@ function render(){
   if(card&&card.eid)db.push('<div class="kv"><span>EID</span><b class="mono">'+esc(card.eid)+'</b></div>');
   if(card&&card.freeNonVolatileMemoryBytes!=null)db.push('<div class="kv"><span>芯片剩余空间</span><b>'+(card.freeNonVolatileMemoryBytes/1024).toFixed(1)+' KB</b></div>');
   if(st.selectedReader)db.push('<div class="kv"><span>读卡器</span><b>'+esc(st.selectedReader)+'</b></div>');
+  const readers=d.readers||[];
+  if(readers.length>1){
+    db.push('<div class="row">'+readers.map((r,i)=>'<button data-act="reader" data-reader="'+esc(r.id)+'" class="'+(r.selected?'primary':'')+'" '+(r.selected?'disabled':'')+'>'+(r.selected?'🟢 ':'🔀 ')+esc(r.name||('卡槽 '+(i+1)))+'</button>').join('')+'</div>');
+  }
   $('#deviceBox').innerHTML=db.join('')||'<div class="muted">无数据</div>';
 
   // guard
@@ -4552,7 +4560,15 @@ document.addEventListener('click',async ev=>{
   if(act==='deleteReq')return run(async()=>{const r=await api('/api/v1/delete/request','POST',{profile:$('#aProfile').value});$('#aToken').value=r.token||'';return r},'删除令牌已生成');
   if(act==='deleteConfirm')return run(()=>api('/api/v1/delete/confirm','POST',{token:$('#aToken').value}),'已删除');
   if(act==='download')return run(()=>api('/api/v1/download','POST',{activationCode:$('#aAc').value,confirmationCode:$('#aCc').value||undefined}),'下载已开始');
-  if(act==='reader')return run(()=>api('/api/v1/reader','POST',{reader:'2'}),'已切换读卡器');
+  if(act==='reader'){
+    let target=btn.dataset.reader;
+    if(!target){
+      const list=(S.data&&S.data.readers)||[];
+      const next=list.find(r=>!r.selected);
+      target=next?next.id:'2';
+    }
+    return run(()=>api('/api/v1/reader','POST',{reader:target}),'已切换读卡器/卡槽');
+  }
   if(act==='guardToggle')return run(()=>api('/api/v1/dataguard','POST',{enabled:!(S.data&&S.data.status&&S.data.status.dataGuard&&S.data.status.dataGuard.enabled)}),'流量卫士已更新');
   if(act==='guardApply')return run(()=>api('/api/v1/dataguard/apply','POST',{}),'已锁定当前卡数据');
   if(act==='proxyTest')return run(async()=>{const r=await api('/api/v1/proxy/test','POST',{controllerUrl:$('#pUrl').value,secret:$('#pSecret').value||undefined});toast(r.alive?('连接成功 · '+(r.version||'ok')):('连接失败 · '+(r.error||'')),!r.alive);return r});

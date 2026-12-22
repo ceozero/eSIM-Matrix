@@ -1,0 +1,71 @@
+name: Build Privileged Rooted APK & Magisk Module
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'lib/**'
+      - 'android/**'
+      - 'magisk_template/**'
+      - 'scripts/**'
+      - 'pubspec.yaml'
+      - '.github/workflows/build-privileged.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_ARTIFACT_PREFIX: io.github.hg552.esimmatrix.privileged
+  FLUTTER_VERSION: 3.47.2
+
+jobs:
+  build-privileged:
+    name: Build Android Privileged (Rooted Magisk)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Read version
+        id: meta
+        run: |
+          version="$(awk '/^version:/ { print $2; exit }' pubspec.yaml)"
+          version_clean="${version//+/-}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version_clean=$version_clean" >> "$GITHUB_OUTPUT"
+
+      - name: Analyze and run gateway unit tests
+        run: |
+          flutter pub get
+          dart analyze lib/services/remote_gateway_service.dart lib/services/remote_profile_controller.dart
+          flutter test test/services/remote_gateway_dashboard_test.dart test/services/remote_gateway_service_test.dart
+
+      - name: Build Privileged APK (single clean reproducible pass)
+        run: |
+          python3 scripts/reproduce_community.py --variant privileged --output build/reproduced
+          mkdir -p dist
+          APK="build/reproduced/community.apk"
+          cp "$APK" "dist/${ANDROID_ARTIFACT_PREFIX}-${{ steps.meta.outputs.version_clean }}-arm64-v8a.apk"
+          python3 scripts/package_rooted_android.py \
+            --apk "$APK" \
+            --output "dist/${ANDROID_ARTIFACT_PREFIX}-${{ steps.meta.outputs.version_clean }}-magisk.zip" \
+            --version "${{ steps.meta.outputs.version }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: esim-matrix-privileged-magisk
+          path: dist/*
+          if-no-files-found: error

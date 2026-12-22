@@ -573,8 +573,20 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     if (readers.isEmpty) throw StateError('selected_reader_unavailable');
     Reader? matched;
     final index = int.tryParse(normalized);
-    if (index != null && index >= 1 && index <= readers.length) {
-      matched = readers[index - 1];
+    if (index != null) {
+      final listed = await listReaders();
+      if (index >= 1 && index <= listed.length) {
+        final chosen = listed[index - 1];
+        if (chosen.id.toLowerCase().startsWith('estk:')) {
+          return selectReader(chosen.id);
+        }
+        matched = readers
+            .where((r) => r.id.toLowerCase() == chosen.id.toLowerCase())
+            .firstOrNull;
+      }
+      if (matched == null && index >= 1 && index <= readers.length) {
+        matched = readers[index - 1];
+      }
     }
     matched ??= readers
         .where((r) => r.id.toLowerCase() == normalized.toLowerCase())
