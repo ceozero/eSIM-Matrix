@@ -27,6 +27,10 @@ class _SmsRelayPageState extends State<SmsRelayPage>
   final TextEditingController _tokenController = TextEditingController();
   final TextEditingController _chatIdController = TextEditingController();
   final TextEditingController _cfChannelController = TextEditingController();
+  final TextEditingController _barkServerUrlController = TextEditingController();
+  final TextEditingController _barkDeviceKeyController = TextEditingController();
+  final TextEditingController _barkFullUrlController = TextEditingController();
+  final TextEditingController _barkGroupController = TextEditingController();
   final TextEditingController _activationCodeController = TextEditingController();
   final TextEditingController _confirmationCodeController = TextEditingController();
 
@@ -34,7 +38,9 @@ class _SmsRelayPageState extends State<SmsRelayPage>
   bool _saving = false;
   bool _requestingPermission = false;
   bool _available = false;
+  bool _gatewayAvailable = true;
   bool _permissionGranted = false;
+  bool _callPermissionGranted = false;
   bool _enabled = false;
   bool _tokenConfigured = false;
   String _mode = SmsRelayMode.telegram;
@@ -46,6 +52,17 @@ class _SmsRelayPageState extends State<SmsRelayPage>
   bool _testingTelegram = false;
   int? _lastDeliveryAtMillis;
   String? _lastDeliveryError;
+  bool _barkEnabled = false;
+  bool _barkKeyConfigured = false;
+  bool _barkPushSms = true;
+  bool _barkPushCalls = true;
+  bool _barkPushSwitch = true;
+  bool _barkPushBattery = true;
+  int? _barkLastDeliveryAtMillis;
+  String? _barkLastDeliveryError;
+  bool _savingBark = false;
+  bool _testingBark = false;
+  String? _barkError;
   String? _savedChatId;
   String? _error;
   List<SmsHistoryEntry> _history = const <SmsHistoryEntry>[];
@@ -148,6 +165,10 @@ class _SmsRelayPageState extends State<SmsRelayPage>
     _endpointController.dispose();
     _tokenController.dispose();
     _cfChannelController.dispose();
+    _barkServerUrlController.dispose();
+    _barkDeviceKeyController.dispose();
+    _barkFullUrlController.dispose();
+    _barkGroupController.dispose();
     _chatIdController.dispose();
     _activationCodeController.dispose();
     _confirmationCodeController.dispose();
@@ -172,8 +193,12 @@ class _SmsRelayPageState extends State<SmsRelayPage>
       if (!mounted) return;
       setState(() {
         _permissionGranted = permissionGranted;
+        _callPermissionGranted = configuration.hasCallPermission;
+        _gatewayAvailable = configuration.gatewayAvailable;
         _lastDeliveryAtMillis = configuration.lastDeliveryAtMillis;
         _lastDeliveryError = configuration.lastDeliveryError;
+        _barkLastDeliveryAtMillis = configuration.barkLastDeliveryAtMillis;
+        _barkLastDeliveryError = configuration.barkLastDeliveryError;
         _history = history;
         if (permissionGranted && _error == 'permission_denied') {
           _error = null;
@@ -204,11 +229,15 @@ class _SmsRelayPageState extends State<SmsRelayPage>
       _endpointController.text = configuration.endpoint ?? '';
       _chatIdController.text = configuration.telegramChatId ?? '';
       _cfChannelController.text = configuration.cfChannelId ?? '';
+      _barkServerUrlController.text = configuration.barkServerUrl;
+      _barkGroupController.text = configuration.barkGroup;
       _cfTokenConfigured = configuration.cfTokenConfigured;
       _savedChatId = configuration.telegramChatId;
       setState(() {
         _available = true;
+        _gatewayAvailable = configuration.gatewayAvailable;
         _permissionGranted = permissionGranted;
+        _callPermissionGranted = configuration.hasCallPermission;
         _enabled = configuration.enabled;
         _mode = configuration.mode;
         _tokenConfigured = switch (configuration.mode) {
@@ -220,13 +249,28 @@ class _SmsRelayPageState extends State<SmsRelayPage>
         _telegramTokenConfigured = configuration.telegramTokenConfigured;
         _lastDeliveryAtMillis = configuration.lastDeliveryAtMillis;
         _lastDeliveryError = configuration.lastDeliveryError;
+        _barkEnabled = configuration.barkEnabled;
+        _barkKeyConfigured = configuration.barkKeyConfigured;
+        _barkPushSms = configuration.barkPushSms;
+        _barkPushCalls = configuration.barkPushCalls;
+        _barkPushSwitch = configuration.barkPushSwitch;
+        _barkPushBattery = configuration.barkPushBattery;
+        _barkLastDeliveryAtMillis = configuration.barkLastDeliveryAtMillis;
+        _barkLastDeliveryError = configuration.barkLastDeliveryError;
         _history = history;
         _gatewayApiToken = gwConfig?.apiToken;
         _error = null;
+        _barkError = null;
         _loading = false;
       });
-      if (_enabled || (_telegramTokenConfigured && (_savedChatId?.isNotEmpty ?? false))) {
-        unawaited(RemoteGatewayService.instance.resumeIfEnabled());
+      if (_enabled ||
+          _barkEnabled ||
+          (_telegramTokenConfigured && (_savedChatId?.isNotEmpty ?? false))) {
+        unawaited(
+          RemoteGatewayService.instance
+              .resumeIfEnabled()
+              .catchError((Object _) {}),
+        );
       }
       unawaited(_loadGatewayProfiles());
     } on PlatformException {
@@ -244,13 +288,22 @@ class _SmsRelayPageState extends State<SmsRelayPage>
     }
   }
 
-  Future<bool> _requestPermission() async {
+  Future<bool> _requestPermission({
+    bool requireSms = true,
+    bool requireCall = false,
+  }) async {
     setState(() => _requestingPermission = true);
     try {
-      final granted = await _service.requestPermission();
+      final granted = await _service.requestPermission(
+        requireSms: requireSms,
+        requireCall: requireCall,
+      );
+      final hasSms = await _service.hasPermission();
+      final hasCall = await _service.hasCallPermission();
       if (!mounted) return granted;
       setState(() {
-        _permissionGranted = granted;
+        _permissionGranted = hasSms;
+        _callPermissionGranted = hasCall;
         _error = granted ? null : 'permission_denied';
         _requestingPermission = false;
       });
@@ -512,10 +565,18 @@ class _SmsRelayPageState extends State<SmsRelayPage>
       );
       _tokenController.clear();
       await _load();
-      if (_enabled || (_telegramTokenConfigured && (_savedChatId?.isNotEmpty ?? false))) {
-        unawaited(RemoteGatewayService.instance.resumeIfEnabled());
+      if (_enabled ||
+          _barkEnabled ||
+          (_telegramTokenConfigured && (_savedChatId?.isNotEmpty ?? false))) {
+        unawaited(
+          RemoteGatewayService.instance
+              .resumeIfEnabled()
+              .catchError((Object _) {}),
+        );
       } else {
-        unawaited(RemoteGatewayService.instance.stop());
+        unawaited(
+          RemoteGatewayService.instance.stop().catchError((Object _) {}),
+        );
       }
       if (mounted) {
         ScaffoldMessenger.of(
@@ -557,10 +618,357 @@ class _SmsRelayPageState extends State<SmsRelayPage>
       await _service.clearToken();
       _tokenController.clear();
       await _load();
-      unawaited(RemoteGatewayService.instance.stop());
+      if (!_barkEnabled) {
+        unawaited(RemoteGatewayService.instance.stop());
+      }
     } on PlatformException {
       if (mounted) setState(() => _error = 'settings_unavailable');
     }
+  }
+
+  Future<void> _saveBark() async {
+    final fullUrl = _barkFullUrlController.text.trim();
+    final serverUrl = _barkServerUrlController.text.trim();
+    final deviceKey = _barkDeviceKeyController.text.trim();
+    final group = _barkGroupController.text.trim();
+    if (fullUrl.isNotEmpty) {
+      if (!SmsRelayService.isValidBarkFullUrl(fullUrl)) {
+        setState(() => _barkError = 'invalid_endpoint');
+        return;
+      }
+      if (deviceKey.isNotEmpty) {
+        setState(() => _barkError = 'bark_input_conflict');
+        return;
+      }
+    } else if (serverUrl.isNotEmpty && !SmsRelayService.isValidBarkServerUrl(serverUrl)) {
+      setState(() => _barkError = 'invalid_endpoint');
+      return;
+    }
+    if (_barkEnabled) {
+      final needSms = _barkPushSms && !_permissionGranted;
+      final needCall = _gatewayAvailable && _barkPushCalls && !_callPermissionGranted;
+      if (needSms || needCall) {
+        final ok = await _requestPermission(
+          requireSms: needSms,
+          requireCall: needCall,
+        );
+        if (!ok) {
+          if (mounted) {
+            setState(() => _barkError = needCall && !needSms ? 'call_permission_denied' : 'permission_denied');
+          }
+          return;
+        }
+      }
+    }
+    setState(() {
+      _savingBark = true;
+      _barkError = null;
+    });
+    try {
+      await _service.saveBarkConfiguration(
+        enabled: _barkEnabled,
+        serverUrl: fullUrl.isNotEmpty ? null : serverUrl,
+        deviceKey: fullUrl.isNotEmpty || deviceKey.isEmpty ? null : deviceKey,
+        fullUrl: fullUrl.isEmpty ? null : fullUrl,
+        group: group.isEmpty ? 'eSIM-Matrix' : group,
+        pushSms: _barkPushSms,
+        pushCalls: _gatewayAvailable ? _barkPushCalls : false,
+        pushSwitch: _gatewayAvailable ? _barkPushSwitch : false,
+        pushBattery: _gatewayAvailable ? _barkPushBattery : false,
+      );
+      _barkDeviceKeyController.clear();
+      _barkFullUrlController.clear();
+      await _load();
+      unawaited(
+        RemoteGatewayService.instance
+            .resumeIfEnabled()
+            .catchError((Object _) {}),
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Bark 推送配置已保存')),
+        );
+      }
+    } on PlatformException catch (error) {
+      if (mounted) setState(() => _barkError = error.code);
+    } catch (_) {
+      if (mounted) setState(() => _barkError = 'storage_error');
+    } finally {
+      if (mounted) setState(() => _savingBark = false);
+    }
+  }
+
+  Future<void> _testBark() async {
+    setState(() {
+      _testingBark = true;
+      _barkError = null;
+    });
+    try {
+      await _service.testBark();
+      await _refreshHistory();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('✅ Bark 测试推送已发出，请查看 iPhone 通知')),
+        );
+      }
+    } on PlatformException catch (error) {
+      if (mounted) setState(() => _barkError = error.code);
+    } catch (_) {
+      if (mounted) setState(() => _barkError = 'network_error');
+    } finally {
+      if (mounted) setState(() => _testingBark = false);
+    }
+  }
+
+  Future<void> _clearBark() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('清除 Bark 配置'),
+        content: const Text('确定要移除已加密保存的 Bark Device Key 并关闭 Bark 推送吗？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('确认清除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await _service.clearBarkConfiguration();
+      _barkDeviceKeyController.clear();
+      _barkFullUrlController.clear();
+      await _load();
+      unawaited(
+        RemoteGatewayService.instance
+            .resumeIfEnabled()
+            .catchError((Object _) {}),
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Bark 推送配置已清除')),
+        );
+      }
+    } on PlatformException catch (error) {
+      if (mounted) setState(() => _barkError = error.code);
+    }
+  }
+
+  String _barkErrorMessage(String code) => switch (code) {
+    'invalid_endpoint' || 'https_required' =>
+      'Bark 地址无效：公网需使用 https://，内网/Tailscale 可用 http://，官方地址请不要在服务器框直接拼接 Key',
+    'bark_key_required' || 'bark_config_required' =>
+      '请填写 Bark Device Key（更换服务器地址时也需重新提供新 Key），或使用下方完整链接导入',
+    'bark_input_conflict' =>
+      '“完整链接导入”与手动填写 Device Key 不能同时输入，请只使用其中一种方式',
+    'invalid_bark_key' => 'Bark Device Key 格式无效，请检查是否包含多余空格或斜杠',
+    'permission_denied' => '请先授予短信接收权限以启用短信 Bark 推送',
+    'call_permission_denied' => '请先授予读取电话状态权限以启用来电 Bark 推送',
+    'bark_invalid_response' || 'bark_incomplete_response' =>
+      'Bark 服务器返回了无效或不完整的响应，请确认地址为有效的 Bark 服务端',
+    'network_error' => '连接 Bark 服务器失败，请检查网络或自建服务地址',
+    _ => 'Bark 操作失败 ($code)',
+  };
+
+  String _barkDeliveryLabel() {
+    if (_barkLastDeliveryError != null) {
+      return '最近推送失败：$_barkLastDeliveryError';
+    }
+    final deliveredAt = _barkLastDeliveryAtMillis;
+    if (deliveredAt == null) return '尚未发送过 Bark 推送';
+    return '最近推送成功：${_formatHistoryTime(deliveredAt)}';
+  }
+
+  Widget _buildBarkCard() {
+    final theme = Theme.of(context);
+    final subtle = theme.colorScheme.onSurfaceVariant;
+    return _buildCardContainer(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.notifications_active_outlined, color: theme.colorScheme.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Bark 推送（并行通道 · 支持自建）',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    Text(
+                      '可独立使用，也可与 Telegram / Webhook 并行推送至 iPhone',
+                      style: theme.textTheme.bodySmall?.copyWith(color: subtle),
+                    ),
+                  ],
+                ),
+              ),
+              Switch(
+                value: _barkEnabled,
+                onChanged: _savingBark
+                    ? null
+                    : (value) => setState(() {
+                          _barkEnabled = value;
+                          _barkError = null;
+                        }),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _barkFullUrlController,
+            obscureText: true,
+            autocorrect: false,
+            enableSuggestions: false,
+            textInputAction: TextInputAction.next,
+            decoration: const InputDecoration(
+              labelText: '完整 Bark 链接一键导入（选填）',
+              hintText: '如 https://bark.example.com/subpath/MyDeviceKey',
+              helperText: '自动拆分末段为加密 Key 并保留自建前缀；使用此项时下方 Key 留空',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _barkServerUrlController,
+            keyboardType: TextInputType.url,
+            autocorrect: false,
+            textInputAction: TextInputAction.next,
+            decoration: const InputDecoration(
+              labelText: 'Bark 服务器基础地址',
+              hintText: 'https://api.day.app 或自建地址如 https://bark.example.com',
+              helperText: '公网需 HTTPS，局域网 / Tailscale 支持 HTTP；不含 Device Key',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _barkDeviceKeyController,
+            obscureText: true,
+            autocorrect: false,
+            enableSuggestions: false,
+            textInputAction: TextInputAction.next,
+            decoration: InputDecoration(
+              labelText: 'Bark Device Key',
+              hintText: _barkKeyConfigured
+                  ? '已使用 Keystore 加密保存；更换服务器地址时需重新填写'
+                  : '在 iOS Bark App 中复制的 Device Key',
+              border: const OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _barkGroupController,
+            autocorrect: false,
+            textInputAction: TextInputAction.done,
+            decoration: const InputDecoration(
+              labelText: '通知分组前缀（选填）',
+              hintText: 'eSIM-Matrix',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            '推送事件范围',
+            style: theme.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilterChip(
+                label: const Text('📩 短信（OTP自动复制）'),
+                selected: _barkPushSms,
+                onSelected: _savingBark ? null : (v) => setState(() => _barkPushSms = v),
+              ),
+              if (_gatewayAvailable) ...[
+                FilterChip(
+                  label: const Text('📞 来电振铃'),
+                  selected: _barkPushCalls,
+                  onSelected: _savingBark ? null : (v) => setState(() => _barkPushCalls = v),
+                ),
+                FilterChip(
+                  label: const Text('🔄 切卡 / 就绪 / 回滚'),
+                  selected: _barkPushSwitch,
+                  onSelected: _savingBark ? null : (v) => setState(() => _barkPushSwitch = v),
+                ),
+                FilterChip(
+                  label: const Text('🔋 低电量 / 断电 / 高温'),
+                  selected: _barkPushBattery,
+                  onSelected: _savingBark ? null : (v) => setState(() => _barkPushBattery = v),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 10),
+          Text(
+            _barkDeliveryLabel(),
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: _barkLastDeliveryError != null ? theme.colorScheme.error : subtle,
+            ),
+          ),
+          if (_barkError != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _barkErrorMessage(_barkError!),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.error,
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: _savingBark ? null : _saveBark,
+                  icon: _savingBark
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.save_outlined, size: 18),
+                  label: const Text('保存 Bark 配置'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: _savingBark || _testingBark || !_barkKeyConfigured
+                    ? null
+                    : _testBark,
+                icon: _testingBark
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.send_outlined, size: 18),
+                label: const Text('测试推送'),
+              ),
+              if (_barkKeyConfigured) ...[
+                const SizedBox(width: 4),
+                IconButton(
+                  tooltip: '清除 Bark 配置',
+                  onPressed: _savingBark ? null : _clearBark,
+                  icon: const Icon(Icons.delete_outline),
+                ),
+              ],
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   String _errorMessage(AppLocalizations l10n) => switch (_error) {
@@ -742,6 +1150,8 @@ class _SmsRelayPageState extends State<SmsRelayPage>
         _history = history;
         _lastDeliveryAtMillis = configuration.lastDeliveryAtMillis;
         _lastDeliveryError = configuration.lastDeliveryError;
+        _barkLastDeliveryAtMillis = configuration.barkLastDeliveryAtMillis;
+        _barkLastDeliveryError = configuration.barkLastDeliveryError;
       });
     } catch (_) {}
   }
@@ -1086,7 +1496,7 @@ class _SmsRelayPageState extends State<SmsRelayPage>
                   ];
                   final originText = originParts.isEmpty ? '本机接收' : originParts.join(' · ');
                   final statusText = item.delivered
-                      ? '已转发 (${item.mode == SmsRelayMode.telegram ? "Telegram" : item.mode == SmsRelayMode.cfWorker ? "CF Worker" : "Webhook"})'
+                      ? '已转发 (${item.mode == SmsRelayMode.telegram ? "Telegram" : item.mode == SmsRelayMode.cfWorker ? "CF Worker" : item.mode == SmsRelayMode.bark ? "Bark" : "Webhook"})'
                       : '失败 (${item.errorCode ?? "error"})';
                   return Container(
                     padding: const EdgeInsets.all(12),
@@ -1831,6 +2241,8 @@ class _SmsRelayPageState extends State<SmsRelayPage>
                 child: Text(_errorMessage(l10n)),
               ),
             ],
+            const SizedBox(height: 12),
+            _buildBarkCard(),
             const SizedBox(height: 12),
             _buildHistoryCard(l10n),
             const SizedBox(height: 12),

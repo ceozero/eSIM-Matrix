@@ -50,8 +50,8 @@ jobs:
       - name: Analyze and run gateway unit tests
         run: |
           flutter pub get
-          dart analyze lib/services/remote_gateway_service.dart lib/services/remote_profile_controller.dart
-          flutter test test/services/remote_gateway_dashboard_test.dart test/services/remote_gateway_service_test.dart
+          dart analyze lib/services/remote_gateway_service.dart lib/services/remote_profile_controller.dart lib/services/sms_relay_service.dart lib/pages/sms_relay_page.dart
+          flutter test test/services/remote_gateway_dashboard_test.dart test/services/remote_gateway_service_test.dart test/services/sms_relay_service_test.dart
 
       - name: Build Privileged APK (single clean reproducible pass)
         run: |
@@ -63,6 +63,11 @@ jobs:
             --apk "$APK" \
             --output "dist/${ANDROID_ARTIFACT_PREFIX}-${{ steps.meta.outputs.version_clean }}-magisk.zip" \
             --version "${{ steps.meta.outputs.version }}"
+
+      - name: Run Android Kotlin relay unit tests
+        run: |
+          cd android
+          ./gradlew :app:testPrivilegedDebugUnitTest --tests "io.github.hg552.esimmatrix.BarkPushClientTest" --tests "io.github.hg552.esimmatrix.SmsRelayEndpointValidatorTest" --tests "io.github.hg552.esimmatrix.TelegramBotClientTest"
 
       - uses: actions/upload-artifact@v4
         with:

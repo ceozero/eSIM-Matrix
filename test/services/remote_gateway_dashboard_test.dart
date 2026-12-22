@@ -90,6 +90,7 @@ void main() {
       // missing, so both are asserted as part of the served document.
       expect(body, contains('id="login"'));
       expect(body, contains('id="guardBox"'));
+      expect(body, contains('id="barkBox"'));
       expect(body, contains('/api/v1/dashboard'));
     });
 
@@ -382,6 +383,82 @@ void main() {
       expect(text, isNot(contains('ch_7a4c947e0aa1')));
       expect(text, contains('ch_7a4…0aa1'));
     });
+
+    test('bark endpoints configure, test, and clear self-hosted Bark push', () async {
+      final initial = jsonDecode(
+        await (await get('/api/v1/bark')).transform(utf8.decoder).join(),
+      ) as Map;
+      expect(initial['enabled'], isFalse);
+      expect(initial['serverUrl'], 'https://api.day.app');
+
+      final bad = await post(
+        '/api/v1/bark',
+        payload: {'enabled': true, 'serverUrl': 'http://bark.example.com', 'deviceKey': 'k1'},
+      );
+      expect(bad.status, HttpStatus.conflict);
+      expect((bad.body! as Map)['error'], 'invalid_endpoint');
+
+      final badTypes = await post(
+        '/api/v1/bark',
+        payload: {'enabled': 'yes', 'serverUrl': 123},
+      );
+      expect(badTypes.status, HttpStatus.conflict);
+      expect((badTypes.body! as Map)['error'], 'invalid_config');
+
+      final conflict = await post(
+        '/api/v1/bark',
+        payload: {
+          'enabled': true,
+          'fullUrl': 'https://bark.selfhosted.net/sub/SecretKeyXYZ',
+          'deviceKey': 'AnotherKey',
+        },
+      );
+      expect(conflict.status, HttpStatus.conflict);
+      expect((conflict.body! as Map)['error'], 'bark_input_conflict');
+
+      final imported = await post(
+        '/api/v1/bark',
+        payload: {
+          'enabled': true,
+          'fullUrl': 'https://bark.selfhosted.net/sub/SecretKeyXYZ',
+          'group': 'RouterSIM',
+        },
+      );
+      expect(imported.status, HttpStatus.ok);
+      final importedJson = jsonEncode(imported.body);
+      expect(importedJson, isNot(contains('SecretKeyXYZ')));
+      expect((imported.body! as Map)['serverUrl'], 'https://bark.selfhosted.net/sub');
+
+      final saved = await post(
+        '/api/v1/bark',
+        payload: {
+          'enabled': true,
+          'serverUrl': 'https://bark.selfhosted.net',
+          'deviceKey': 'MyKey123',
+          'group': 'RouterSIM',
+          'pushSms': true,
+          'pushCalls': true,
+          'pushSwitch': true,
+          'pushBattery': true,
+        },
+      );
+      expect(saved.status, HttpStatus.ok);
+      final savedBody = saved.body! as Map;
+      expect(savedBody['enabled'], isTrue);
+      expect(savedBody['serverUrl'], 'https://bark.selfhosted.net');
+      expect(savedBody['keyConfigured'], isTrue);
+      expect(jsonEncode(savedBody), isNot(contains('MyKey123')));
+
+      final tested = await post('/api/v1/bark/test');
+      expect(tested.status, HttpStatus.ok);
+      expect((tested.body! as Map)['success'], isTrue);
+      expect(relay.barkTestCalls, 1);
+
+      final cleared = await delete('/api/v1/bark');
+      expect(cleared.status, HttpStatus.ok);
+      expect((cleared.body! as Map)['enabled'], isFalse);
+      expect((cleared.body! as Map)['keyConfigured'], isFalse);
+    });
   });
 }
 
@@ -468,15 +545,33 @@ class _Profiles implements RemoteProfileControl {
 }
 
 class _Relay extends SmsRelayService {
-  const _Relay();
+  _Relay();
+
+  bool barkEnabled = false;
+  String barkServerUrl = 'https://api.day.app';
+  bool barkKeyConfigured = false;
+  String barkGroup = 'eSIM-Matrix';
+  bool barkPushSms = true;
+  bool barkPushCalls = true;
+  bool barkPushSwitch = true;
+  bool barkPushBattery = true;
+  int barkTestCalls = 0;
 
   @override
   Future<RemoteGatewayConfiguration> loadGatewayConfiguration() async {
-    return const RemoteGatewayConfiguration(
+    return RemoteGatewayConfiguration(
       enabled: true,
       apiToken: _token,
       telegramToken: null,
       telegramChatId: null,
+      barkEnabled: barkEnabled,
+      barkServerUrl: barkServerUrl,
+      barkKeyConfigured: barkKeyConfigured,
+      barkGroup: barkGroup,
+      barkPushSms: barkPushSms,
+      barkPushCalls: barkPushCalls,
+      barkPushSwitch: barkPushSwitch,
+      barkPushBattery: barkPushBattery,
       canScheduleExactAlarms: false,
     );
   }
@@ -532,7 +627,7 @@ class _Relay extends SmsRelayService {
 
   @override
   Future<SmsRelayConfiguration> loadConfiguration() async =>
-      const SmsRelayConfiguration(
+      SmsRelayConfiguration(
         mode: SmsRelayMode.cfWorker,
         enabled: true,
         endpoint: 'https://nexus-relay.example.workers.dev',
@@ -544,7 +639,64 @@ class _Relay extends SmsRelayService {
         cfTokenConfigured: true,
         lastDeliveryAtMillis: null,
         lastDeliveryError: null,
+        barkEnabled: barkEnabled,
+        barkServerUrl: barkServerUrl,
+        barkKeyConfigured: barkKeyConfigured,
+        barkGroup: barkGroup,
+        barkPushSms: barkPushSms,
+        barkPushCalls: barkPushCalls,
+        barkPushSwitch: barkPushSwitch,
+        barkPushBattery: barkPushBattery,
       );
+
+  @override
+  Future<void> saveBarkConfiguration({
+    required bool enabled,
+    String? serverUrl,
+    String? deviceKey,
+    String? fullUrl,
+    String? group,
+    bool pushSms = true,
+    bool pushCalls = true,
+    bool pushSwitch = true,
+    bool pushBattery = true,
+  }) async {
+    barkEnabled = enabled;
+    if (fullUrl != null && fullUrl.isNotEmpty) {
+      final uri = Uri.parse(fullUrl);
+      final segs = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+      final prefix = segs.length > 1 ? '/${segs.sublist(0, segs.length - 1).join('/')}' : '';
+      barkServerUrl = '${uri.scheme}://${uri.authority}$prefix';
+      barkKeyConfigured = true;
+    } else {
+      if (serverUrl != null && serverUrl.isNotEmpty) {
+        barkServerUrl = serverUrl;
+      }
+      if (deviceKey != null && deviceKey.isNotEmpty) {
+        barkKeyConfigured = true;
+      }
+    }
+    if (group != null && group.isNotEmpty) {
+      barkGroup = group;
+    }
+    barkPushSms = pushSms;
+    barkPushCalls = pushCalls;
+    barkPushSwitch = pushSwitch;
+    barkPushBattery = pushBattery;
+  }
+
+  @override
+  Future<void> testBark() async {
+    barkTestCalls++;
+  }
+
+  @override
+  Future<void> clearBarkConfiguration() async {
+    barkEnabled = false;
+    barkServerUrl = 'https://api.day.app';
+    barkKeyConfigured = false;
+    barkGroup = 'eSIM-Matrix';
+  }
 
   @override
   Future<int> retryFailedHistory({String? id}) async => 1;

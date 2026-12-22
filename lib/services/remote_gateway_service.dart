@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:logging/logging.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -177,6 +178,7 @@ class RemoteGatewayService {
   HttpServer? _loopbackServer;
   String? _serverAddress;
   Timer? _serverRefreshTimer;
+  Timer? _barkHealthTimer;
   Timer? _revertTimer;
   Timer? _basebandPollTimer;
   StreamSubscription<NetworkStatusUpdate>? _networkSubscription;
@@ -192,7 +194,9 @@ class RemoteGatewayService {
   bool _basebandKickTriggered = false;
   String? _lastTelegramError;
   bool? _wasCharging;
-  int _lastHealthAlertMillis = 0;
+  int _lastPowerAlertMillis = 0;
+  int _lastLowBatteryAlertMillis = 0;
+  int _lastHighTempAlertMillis = 0;
   int _maintenanceTickCount = 0;
   final ProxyLinkageService _proxyLinkage = ProxyLinkageService();
   final ProxyMappingResolver _proxyResolver = const ProxyMappingResolver();
@@ -258,6 +262,7 @@ class RemoteGatewayService {
       unawaited(_profiles.refreshNetworkStatus().catchError((Object _) {}));
       return;
     }
+    _stopBarkHealthMonitor();
     _running = true;
     _networkSubscription = _profiles.networkUpdates.listen(
       _onNetworkStatus,
@@ -285,24 +290,65 @@ class RemoteGatewayService {
     } catch (_) {}
   }
 
+  bool get isBarkHealthMonitorRunning => _barkHealthTimer != null;
+
+  void _startBarkHealthMonitor() {
+    if (_running || _barkHealthTimer != null) return;
+    _barkHealthTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+      unawaited(_checkDeviceHealthAlerts());
+    });
+  }
+
+  void _stopBarkHealthMonitor() {
+    _barkHealthTimer?.cancel();
+    _barkHealthTimer = null;
+  }
+
   Future<void> resumeIfEnabled() async {
-    final sms = await _smsRelay.loadConfiguration();
-    final config = await _smsRelay.loadGatewayConfiguration();
-    final session = await _loadSession();
-    final hasTelegram = (config.telegramToken != null || sms.telegramTokenConfigured) &&
-        (config.telegramChatId != null || sms.telegramChatId != null);
-    final hasWebhook = (config.webhookToken != null || sms.webhookTokenConfigured) &&
-        ((config.webhookEndpoint?.isNotEmpty ?? false) ||
-            (sms.webhookEndpoint?.isNotEmpty ?? false));
-    if (!config.enabled && !sms.enabled && session == null && !hasTelegram && !hasWebhook) return;
+    SmsRelayConfiguration? sms;
     try {
-      await start();
-    } catch (error) {
-      _log.warning('Remote gateway could not resume (${_errorCode(error)})');
+      sms = await _smsRelay.loadConfiguration();
+    } catch (_) {
+      return;
+    }
+    RemoteGatewayConfiguration? config;
+    try {
+      config = await _smsRelay.loadGatewayConfiguration();
+    } catch (_) {
+      // Variants without the remote gateway (e.g. nexus) still allow SMS/Bark relay.
+      config = null;
+    }
+    final session = await _loadSession();
+    final hasTelegram = ((config?.telegramToken != null) || sms.telegramTokenConfigured) &&
+        ((config?.telegramChatId != null) || sms.telegramChatId != null);
+    final hasWebhook = ((config?.webhookToken != null) || sms.webhookTokenConfigured) &&
+        (((config?.webhookEndpoint?.isNotEmpty) ?? false) ||
+            (sms.webhookEndpoint?.isNotEmpty ?? false));
+    final hasBark = (config?.barkEnabled == true) || (sms.barkEnabled && sms.barkKeyConfigured);
+    final shouldStartGateway = (config?.enabled == true) ||
+        sms.enabled ||
+        session != null ||
+        hasTelegram ||
+        hasWebhook;
+    if (shouldStartGateway && config != null) {
+      try {
+        await start();
+      } catch (error) {
+        _log.warning('Remote gateway could not resume (${_errorCode(error)})');
+      }
+      return;
+    }
+    if (hasBark && sms.barkPushBattery) {
+      // Bark-only mode monitors device battery/power/temperature without enabling
+      // the :8787 remote-control HTTP server or generating a gateway token.
+      _startBarkHealthMonitor();
+    } else {
+      _stopBarkHealthMonitor();
     }
   }
 
   Future<void> stop() async {
+    _stopBarkHealthMonitor();
     if (!_running && _session == null) {
       await _smsRelay.stopGateway();
       return;
@@ -366,6 +412,23 @@ class RemoteGatewayService {
     try {
       registeredChats = await TelegramRegistry.instance.subscriberCount();
     } catch (_) {}
+    Map<String, Object?> barkSummary = _configuration?.barkToJson() ??
+        const <String, Object?>{
+          'enabled': false,
+          'serverUrl': 'https://api.day.app',
+          'keyConfigured': false,
+          'group': 'eSIM-Matrix',
+          'pushSms': true,
+          'pushCalls': true,
+          'pushSwitch': true,
+          'pushBattery': true,
+          'lastDeliveryAtMillis': null,
+          'lastDeliveryError': null,
+        };
+    try {
+      final smsConfig = await _smsRelay.loadConfiguration();
+      barkSummary = smsConfig.barkToJson();
+    } catch (_) {}
     return {
       'gateway': _running ? 'running' : 'stopped',
       'apiUrl': apiUrl,
@@ -374,6 +437,7 @@ class RemoteGatewayService {
       'registeredChats': registeredChats,
       'card': cardInfo.toJson(),
       'device': health.toJson(),
+      'bark': barkSummary,
       'keepAliveCount': keepAliveRules.length,
       'session': session == null
           ? null
@@ -579,6 +643,7 @@ class RemoteGatewayService {
         final res = await _switchProfile(
           target.iccid,
           duration: Duration(seconds: dwell),
+          isKeepAlive: true,
         );
         // Only stamp the run once the switch actually landed: a cooldown
         // rejection or a card error must leave the rule due, otherwise a failed
@@ -729,6 +794,7 @@ class RemoteGatewayService {
   Future<Map<String, Object?>> _switchProfile(
     String selector, {
     Duration? duration,
+    bool isKeepAlive = false,
   }) async {
     if (!_running) throw const RemoteGatewayException('gateway_stopped');
     final profiles = await _profiles.listProfiles();
@@ -825,6 +891,15 @@ class RemoteGatewayService {
       _session = previousSession;
       _readyNotificationSent = previousReady;
       await _saveSession(previousSession);
+      unawaited(
+        _sendBarkEvent(
+          category: 'switch',
+          title: '❌ 切卡失败：${target.alias}',
+          subtitle: '错误：${_errorCode(error)}',
+          body: '切换至【${target.alias}】失败，已保持原卡状态（错误：${_errorCode(error)}）。',
+          level: 'timeSensitive',
+        ),
+      );
       rethrow;
     }
     // Authoritative pass: the SIM reset can restore the ROM's default data
@@ -845,6 +920,21 @@ class RemoteGatewayService {
       unawaited(_smsRelay.cancelGatewayRevert().catchError((Object _) {}));
     }
     _startBasebandPolling();
+    final mins = duration == null ? null : max(1, (duration.inSeconds / 60).ceil());
+    unawaited(
+      _sendBarkEvent(
+        category: 'switch',
+        title: isKeepAlive
+            ? '🛡️ 保号切卡：${target.alias}'
+            : '🔄 已切卡：${target.alias}',
+        subtitle: '尾号 ${_suffix(target.iccid)}',
+        body: isKeepAlive
+            ? '已自动切至【${target.alias}】执行保号驻网，预计 ${mins ?? 3} 分钟后自动切回默认主卡【${savedDefault.alias}】。'
+            : (mins != null
+                ? '已切换至【${target.alias}】，正在等待搜网注册，预计 $mins 分钟后自动切回【${savedDefault.alias}】。'
+                : '已切换至【${target.alias}】（常驻模式），正在等待基带搜网注册。'),
+      ),
+    );
     return {
       'state': 'waiting_for_service',
       'target': target.alias,
@@ -914,6 +1004,13 @@ class RemoteGatewayService {
         if (AppSettings().mockLocationAutoRestore) {
           await stopMockLocation().catchError((Object _) => false);
         }
+        unawaited(
+          _sendBarkEvent(
+            category: 'switch',
+            title: '🏠 已切回默认主卡：$targetDefaultAlias',
+            body: '已切回默认主卡【$targetDefaultAlias】。',
+          ),
+        );
       }
       return {'state': 'reverted', 'profile': targetDefaultAlias};
     }
@@ -925,6 +1022,17 @@ class RemoteGatewayService {
     } catch (error) {
       _session = previousSession;
       await _saveSession(previousSession);
+      if (!auto) {
+        unawaited(
+          _sendBarkEvent(
+            category: 'switch',
+            title: '❌ 切回主卡失败：$targetDefaultAlias',
+            subtitle: '错误：${_errorCode(error)}',
+            body: '手动从【${session.targetAlias}】切回默认主卡【$targetDefaultAlias】失败（错误：${_errorCode(error)}）。',
+            level: 'timeSensitive',
+          ),
+        );
+      }
       rethrow;
     }
     await _recordSwitchTime();
@@ -950,16 +1058,16 @@ class RemoteGatewayService {
     if (AppSettings().mockLocationAutoRestore) {
       await stopMockLocation().catchError((Object _) => false);
     }
+    final proxyText = restoredProxy != null ? '\n🌐 代理节点已自动恢复为：【$restoredProxy】' : '';
+    final guardText = AppSettings().dataGuardRestoreOnRevert &&
+            (session.guardDataEnabledBefore != null ||
+                session.guardRoamingEnabledBefore != null)
+        ? '\n🛡️ 流量卫士：已恢复切卡前的移动数据开关状态'
+        : '';
+    final locText = AppSettings().mockLocationAutoRestore
+        ? '\n📍 虚拟定位：已恢复真实系统 GPS 定位'
+        : '';
     if (auto) {
-      final proxyText = restoredProxy != null ? '\n🌐 代理节点已自动恢复为：【$restoredProxy】' : '';
-      final guardText = AppSettings().dataGuardRestoreOnRevert &&
-              (session.guardDataEnabledBefore != null ||
-                  session.guardRoamingEnabledBefore != null)
-          ? '\n🛡️ 流量卫士：已恢复切卡前的移动数据开关状态'
-          : '';
-      final locText = AppSettings().mockLocationAutoRestore
-          ? '\n📍 虚拟定位：已恢复真实系统 GPS 定位'
-          : '';
       unawaited(
         _sendTelegramReply(
           _TelegramReply(
@@ -974,6 +1082,18 @@ class RemoteGatewayService {
         ).catchError((Object _) {}),
       );
     }
+    unawaited(
+      _sendBarkEvent(
+        category: 'switch',
+        title: auto
+            ? '🏠 已自动切回主卡：$targetDefaultAlias'
+            : '🏠 已切回默认主卡：$targetDefaultAlias',
+        subtitle: '原卡：${session.targetAlias}',
+        body: auto
+            ? '临时接码/保号时间已到，已自动从【${session.targetAlias}】切回【$targetDefaultAlias】。$guardText$proxyText$locText'
+            : '已从【${session.targetAlias}】手动切回默认主卡【$targetDefaultAlias】。$guardText$proxyText$locText',
+      ),
+    );
     unawaited(
       Future<void>.delayed(const Duration(seconds: 12), () async {
         await _profiles.purgeSwitchNotifications();
@@ -1458,6 +1578,15 @@ class RemoteGatewayService {
       ).catchError((Object _) {}),
     );
     unawaited(
+      _sendBarkEvent(
+        category: 'switch',
+        title: '📡 切卡就绪：${session.targetAlias}',
+        subtitle: subscription.carrierName,
+        body: '已成功连接到基站$carrier$roaming$signal。$guardText$proxyStatusText\n现在可以接收验证码了！',
+        level: 'timeSensitive',
+      ),
+    );
+    unawaited(
       Future<void>.delayed(const Duration(seconds: 3), () async {
         await _profiles.purgeSwitchNotifications();
       }).catchError((Object _) {}),
@@ -1564,6 +1693,15 @@ class RemoteGatewayService {
                 ],
               ),
             ).catchError((Object _) {}),
+          );
+          unawaited(
+            _sendBarkEvent(
+              category: 'switch',
+              title: '🚨 自动切回主卡失败',
+              subtitle: '$targetAlias -> $defaultAlias',
+              body: '已连续尝试 ${_autoRevertRetryBackoffs.length + 1} 次仍无法切回默认主卡【$defaultAlias】（错误：$code），当前仍停留在【$targetAlias】！',
+              level: 'timeSensitive',
+            ),
           );
         }
       }));
@@ -1737,52 +1875,141 @@ class RemoteGatewayService {
     }
   }
 
+  @visibleForTesting
+  Future<void> checkDeviceHealthAlertsForTesting() => _checkDeviceHealthAlerts();
+
+  Future<void> notifyLocalProfileSwitch({
+    required String iccid,
+    required String alias,
+    required bool enabled,
+  }) async {
+    final label = alias.trim().isEmpty ? iccid : alias.trim();
+    await _sendBarkEvent(
+      category: 'switch',
+      title: enabled ? '🔄 本机切卡：$label' : '⏸️ 本机禁用：$label',
+      subtitle: '尾号 ${_suffix(iccid)}',
+      body: enabled
+          ? '已在手机端启用 eSIM 卡片【$label】（尾号 ${_suffix(iccid)}）。'
+          : '已在手机端停用 eSIM 卡片【$label】（尾号 ${_suffix(iccid)}）。',
+    );
+  }
+
+  Future<void> _sendBarkEvent({
+    required String category,
+    required String title,
+    required String body,
+    String? subtitle,
+    String? group,
+    String level = 'active',
+    String? copy,
+    bool autoCopy = false,
+    bool call = false,
+  }) async {
+    try {
+      await _smsRelay.sendBarkNotification(
+        category: category,
+        title: title,
+        body: body,
+        subtitle: subtitle,
+        group: group,
+        level: level,
+        copy: copy,
+        autoCopy: autoCopy,
+        call: call,
+      );
+    } catch (e) {
+      _log.fine('Bark event delivery skipped/failed ($category): $e');
+    }
+  }
+
   Future<void> _checkDeviceHealthAlerts() async {
     try {
       final health = await _smsRelay.getDeviceHealth();
       final now = DateTime.now().millisecondsSinceEpoch;
+      const cooldownMillis = 30 * 60 * 1000;
       final prevCharging = _wasCharging;
       if (health.batteryPercent != null) {
         _wasCharging = health.charging;
       }
-      if (prevCharging == true && !health.charging && health.batteryPercent != null) {
-        _lastHealthAlertMillis = now;
-        await _sendTelegramReply(
-          _TelegramReply(
-            '⚠️ 【备用机断电告警】\n检测到手机外部充电电源已断开！\n'
-            '• 当前电量：${health.batteryPercent}%\n'
-            '• 网络状态：${health.networkType ?? "未知"}\n\n'
-            '请及时检查插座或充电线，防止电量耗尽失联。',
-            keyboard: const [
-              [_TelegramButton('📡 查看设备与基带状态', 'cmd:status')],
-            ],
+
+      if (prevCharging == true &&
+          !health.charging &&
+          health.batteryPercent != null &&
+          now - _lastPowerAlertMillis >= cooldownMillis) {
+        _lastPowerAlertMillis = now;
+        unawaited(
+          _sendBarkEvent(
+            category: 'battery',
+            title: '⚠️ 备用机断电告警（${health.batteryPercent}%）',
+            subtitle: '网络：${health.networkType ?? "未知"}',
+            body: '检测到手机外部充电电源已断开！当前电量 ${health.batteryPercent}%，请及时检查插座或充电线，防止电量耗尽失联。',
+            level: 'timeSensitive',
           ),
         );
-        return;
+        unawaited(
+          _sendTelegramReply(
+            _TelegramReply(
+              '⚠️ 【备用机断电告警】\n检测到手机外部充电电源已断开！\n'
+              '• 当前电量：${health.batteryPercent}%\n'
+              '• 网络状态：${health.networkType ?? "未知"}\n\n'
+              '请及时检查插座或充电线，防止电量耗尽失联。',
+              keyboard: const [
+                [_TelegramButton('📡 查看设备与基带状态', 'cmd:status')],
+              ],
+            ),
+          ).catchError((Object _) {}),
+        );
       }
-      if (now - _lastHealthAlertMillis < 30 * 60 * 1000) return;
+
       if (!health.charging &&
           health.batteryPercent != null &&
-          health.batteryPercent! <= 20) {
-        _lastHealthAlertMillis = now;
-        await _sendTelegramReply(
-          _TelegramReply(
-            '🚨 【备用机低电量告警】\n当前电量仅剩 ${health.batteryPercent}% 且未处于充电状态，即将面临关机失联！',
-            keyboard: const [
-              [_TelegramButton('📡 查看设备状态', 'cmd:status')],
-            ],
+          health.batteryPercent! <= 20 &&
+          now - _lastLowBatteryAlertMillis >= cooldownMillis) {
+        _lastLowBatteryAlertMillis = now;
+        unawaited(
+          _sendBarkEvent(
+            category: 'battery',
+            title: '🚨 备用机低电量告警（${health.batteryPercent}%）',
+            subtitle: '未充电 · ${health.networkType ?? "未知"}',
+            body: '当前电量仅剩 ${health.batteryPercent}% 且未处于充电状态，即将面临关机失联，请尽快充电！',
+            level: 'timeSensitive',
           ),
         );
-      } else if (health.temperatureCelsius != null &&
-          health.temperatureCelsius! >= 45.0) {
-        _lastHealthAlertMillis = now;
-        await _sendTelegramReply(
-          _TelegramReply(
-            '🔥 【备用机高温告警】\n当前电池温度达 ${health.temperatureCelsius!.toStringAsFixed(1)}°C，请注意备用机散热环境！',
-            keyboard: const [
-              [_TelegramButton('📡 查看设备状态', 'cmd:status')],
-            ],
+        unawaited(
+          _sendTelegramReply(
+            _TelegramReply(
+              '🚨 【备用机低电量告警】\n当前电量仅剩 ${health.batteryPercent}% 且未处于充电状态，即将面临关机失联！',
+              keyboard: const [
+                [_TelegramButton('📡 查看设备状态', 'cmd:status')],
+              ],
+            ),
+          ).catchError((Object _) {}),
+        );
+      }
+
+      if (health.temperatureCelsius != null &&
+          health.temperatureCelsius! >= 45.0 &&
+          now - _lastHighTempAlertMillis >= cooldownMillis) {
+        _lastHighTempAlertMillis = now;
+        final tempStr = health.temperatureCelsius!.toStringAsFixed(1);
+        unawaited(
+          _sendBarkEvent(
+            category: 'battery',
+            title: '🔥 备用机高温告警（$tempStr°C）',
+            subtitle: health.batteryPercent != null ? '电量 ${health.batteryPercent}%' : null,
+            body: '当前电池温度达 $tempStr°C，请注意备用机散热环境！',
+            level: 'timeSensitive',
           ),
+        );
+        unawaited(
+          _sendTelegramReply(
+            _TelegramReply(
+              '🔥 【备用机高温告警】\n当前电池温度达 $tempStr°C，请注意备用机散热环境！',
+              keyboard: const [
+                [_TelegramButton('📡 查看设备状态', 'cmd:status')],
+              ],
+            ),
+          ).catchError((Object _) {}),
         );
       }
     } catch (_) {}
@@ -2304,6 +2531,90 @@ class RemoteGatewayService {
           // from loopback without credentials, so returning it would hand the
           // gateway token to any app on the phone. The hub authenticates with
           // the webhook token it already owns.
+        });
+      } else if (request.method == 'GET' && path == '/api/v1/bark') {
+        final cfg = await _smsRelay.loadConfiguration();
+        await _writeJson(request.response, HttpStatus.ok, cfg.barkToJson());
+      } else if (request.method == 'POST' && path == '/api/v1/bark') {
+        final body = await _readJsonBody(request);
+        String? readOptionalString(String key) {
+          if (!body.containsKey(key) || body[key] == null) return null;
+          final value = body[key];
+          if (value is! String) throw const RemoteGatewayException('invalid_config');
+          return value.trim();
+        }
+        bool readOptionalBool(String key, bool fallback) {
+          if (!body.containsKey(key) || body[key] == null) return fallback;
+          final value = body[key];
+          if (value is! bool) throw const RemoteGatewayException('invalid_config');
+          return value;
+        }
+        final serverUrl = readOptionalString('serverUrl');
+        final deviceKey = readOptionalString('deviceKey');
+        final fullUrl = readOptionalString('fullUrl');
+        final group = readOptionalString('group');
+        if (fullUrl != null && fullUrl.isNotEmpty) {
+          if (!SmsRelayService.isValidBarkFullUrl(fullUrl)) {
+            throw const RemoteGatewayException('invalid_endpoint');
+          }
+          if ((deviceKey != null && deviceKey.isNotEmpty) ||
+              (serverUrl != null && serverUrl.isNotEmpty)) {
+            throw const RemoteGatewayException('bark_input_conflict');
+          }
+        } else if (serverUrl != null &&
+            serverUrl.isNotEmpty &&
+            !SmsRelayService.isValidBarkServerUrl(serverUrl)) {
+          throw const RemoteGatewayException('invalid_endpoint');
+        }
+        final current = await _smsRelay.loadConfiguration();
+        final enabled = readOptionalBool('enabled', current.barkEnabled);
+        final pushSms = readOptionalBool('pushSms', current.barkPushSms);
+        final pushCalls = readOptionalBool('pushCalls', current.barkPushCalls);
+        final pushSwitch = readOptionalBool('pushSwitch', current.barkPushSwitch);
+        final pushBattery = readOptionalBool('pushBattery', current.barkPushBattery);
+        try {
+          await _smsRelay.saveBarkConfiguration(
+            enabled: enabled,
+            serverUrl: serverUrl,
+            deviceKey: (deviceKey != null && deviceKey.isNotEmpty) ? deviceKey : null,
+            fullUrl: (fullUrl != null && fullUrl.isNotEmpty) ? fullUrl : null,
+            group: group ?? current.barkGroup,
+            pushSms: pushSms,
+            pushCalls: pushCalls,
+            pushSwitch: pushSwitch,
+            pushBattery: pushBattery,
+          );
+        } on PlatformException catch (error) {
+          throw RemoteGatewayException(error.code);
+        }
+        _configuration = await _smsRelay.loadGatewayConfiguration();
+        final updated = await _smsRelay.loadConfiguration();
+        await _writeJson(request.response, HttpStatus.ok, {
+          'status': 'saved',
+          ...updated.barkToJson(),
+        });
+      } else if (request.method == 'POST' && path == '/api/v1/bark/test') {
+        try {
+          await _smsRelay.testBark();
+        } on PlatformException catch (error) {
+          throw RemoteGatewayException(error.code);
+        }
+        final updated = await _smsRelay.loadConfiguration();
+        await _writeJson(request.response, HttpStatus.ok, {
+          'success': true,
+          ...updated.barkToJson(),
+        });
+      } else if (request.method == 'DELETE' && path == '/api/v1/bark') {
+        try {
+          await _smsRelay.clearBarkConfiguration();
+        } on PlatformException catch (error) {
+          throw RemoteGatewayException(error.code);
+        }
+        _configuration = await _smsRelay.loadGatewayConfiguration();
+        final updated = await _smsRelay.loadConfiguration();
+        await _writeJson(request.response, HttpStatus.ok, {
+          'status': 'cleared',
+          ...updated.barkToJson(),
         });
       } else if (request.method == 'GET' && path == '/api/v1/logs') {
         await _writeJson(request.response, HttpStatus.ok, {
@@ -4356,6 +4667,7 @@ label{display:block;font-size:.76rem;color:var(--muted);margin:10px 0 6px}
   <div class="logo">eSIM<i>·</i>Matrix</div>
   <span id="gwPill" class="pill">连接中…</span>
   <span id="guardPill" class="pill hide">流量卫士</span>
+  <span id="barkPill" class="pill hide">Bark</span>
   <span id="proxyPill" class="pill hide">代理</span>
   <span id="locPill" class="pill hide">定位</span>
   <span style="flex:1"></span>
@@ -4374,6 +4686,7 @@ label{display:block;font-size:.76rem;color:var(--muted);margin:10px 0 6px}
     <div class="card"><h2>当前会话</h2><div id="sessionBox"></div></div>
     <div class="card"><h2>基带与设备</h2><div id="deviceBox"></div></div>
     <div class="card"><h2>流量卫士</h2><div id="guardBox"></div></div>
+    <div class="card"><h2>Bark 推送</h2><div id="barkBox"></div></div>
     <div class="card"><h2>代理联动</h2><div id="proxyBox"></div></div>
     <div class="card"><h2>虚拟定位</h2><div id="locationBox"></div></div>
   </div>
@@ -4395,7 +4708,7 @@ const $=(s,r=document)=>r.querySelector(s);
 const FLAG={US:'🇺🇸',HK:'🇭🇰',TW:'🇹🇼',JP:'🇯🇵',SG:'🇸🇬',GB:'🇬🇧',EE:'🇪🇪',DE:'🇩🇪',CA:'🇨🇦',AU:'🇦🇺',FR:'🇫🇷',KR:'🇰🇷',NL:'🇳🇱',TH:'🇹🇭',MY:'🇲🇾',PH:'🇵🇭',VN:'🇻🇳',CN:'🇨🇳',IN:'🇮🇳',TR:'🇹🇷',BR:'🇧🇷',RU:'🇷🇺'};
 const KEYWORDS=[[/(?:^|[^a-z])(us|usa|america)(?:[^a-z]|$)|美国|美卡|saily|t-mobile|verizon|at&t|洛杉矶|硅谷|纽约/i,'US'],[/hong\s*kong|香港|港卡|csl|clubsim|(?<![a-z])hk(?![a-z])/i,'HK'],[/taiwan|台湾|中華|中华|(?<![a-z])tw(?![a-z])/i,'TW'],[/japan|日本|docomo|softbank|(?<![a-z])jp(?![a-z])/i,'JP'],[/singapore|新加坡|(?<![a-z])sg(?![a-z])/i,'SG'],[/estonia|爱沙尼亚|elisa|(?<![a-z])ee(?![a-z])/i,'EE'],[/united\s*kingdom|britain|英国|giffgaff|vodafone|(?<![a-z])(uk|gb)(?![a-z])/i,'GB'],[/germany|德国|telekom|(?<![a-z])de(?![a-z])/i,'DE'],[/canada|加拿大|(?<![a-z])ca(?![a-z])/i,'CA'],[/australia|澳洲|澳大利亚|(?<![a-z])au(?![a-z])/i,'AU'],[/france|法国|(?<![a-z])fr(?![a-z])/i,'FR'],[/korea|韩国|(?<![a-z])kr(?![a-z])/i,'KR'],[/netherlands|荷兰|(?<![a-z])nl(?![a-z])/i,'NL'],[/thailand|泰国|(?<![a-z])th(?![a-z])/i,'TH'],[/malaysia|马来|(?<![a-z])my(?![a-z])/i,'MY'],[/philippines|菲律宾|(?<![a-z])ph(?![a-z])/i,'PH'],[/vietnam|越南|(?<![a-z])vn(?![a-z])/i,'VN'],[/中国|china|(?<![a-z])cn(?![a-z])/i,'CN']];
 const PREFIX={'204':'NL','208':'FR','214':'ES','222':'IT','228':'CH','232':'AT','234':'GB','235':'GB','238':'DK','240':'SE','242':'NO','244':'FI','248':'EE','250':'RU','255':'UA','262':'DE','268':'PT','272':'IE','274':'IS','276':'AL','278':'MT','280':'CY','282':'GE','286':'TR','302':'CA','310':'US','311':'US','312':'US','313':'US','314':'US','315':'US','316':'US','334':'MX','404':'IN','405':'IN','406':'IN','410':'PK','413':'LK','414':'MM','415':'LB','416':'JO','417':'SY','418':'IQ','419':'KW','420':'SA','421':'YE','422':'OM','424':'AE','425':'IL','426':'BH','427':'QA','428':'MN','429':'NP','430':'AE','431':'AE','432':'IR','440':'JP','441':'JP','450':'KR','452':'VN','454':'HK','455':'MO','456':'KH','457':'LA','460':'CN','461':'CN','466':'TW','467':'KP','470':'BD','472':'MV','502':'MY','505':'AU','510':'ID','514':'TL','515':'PH','520':'TH','525':'SG','528':'BN','530':'NZ','536':'NR','537':'PG','539':'TO','540':'SB','541':'VU','542':'FJ','544':'AS','546':'NC','547':'PF','548':'CK','549':'WS','550':'FM','551':'MH','552':'PW','553':'TV','555':'NU','602':'EG','603':'DZ','604':'MA','605':'TN','606':'LY','607':'GM','608':'SN','609':'MR','610':'ML','611':'GN','612':'CI','613':'BF','614':'NE','615':'TG','616':'BJ','617':'MU','618':'LR','619':'SL','620':'GH','621':'NG','622':'TD','623':'CF','624':'CM','625':'CV','626':'ST','627':'GQ','628':'GA','629':'CG','630':'CD','631':'AO','632':'GW','633':'SC','634':'SD','635':'RW','636':'ET','637':'SO','638':'DJ','639':'KE','640':'TZ','641':'UG','642':'BI','643':'MZ','645':'ZM','646':'MG','647':'RE','648':'ZW','649':'NA','650':'MW','651':'LS','652':'BW','653':'SZ','654':'KM','655':'ZA','657':'ER','659':'SS','702':'BZ','704':'GT','706':'SV','708':'HN','710':'NI','712':'CR','714':'PA','716':'PE','722':'AR','724':'BR','730':'CL','732':'CO','734':'VE','736':'BO','738':'GY','740':'EC','742':'GF','744':'PY','746':'SR','748':'UY','750':'FK'};
-const S={token:sessionStorage.getItem('matrix_token')||sessionStorage.getItem('nexus_token')||'',data:null,timer:null,busy:false,proxyCfg:null};
+const S={token:sessionStorage.getItem('matrix_token')||sessionStorage.getItem('nexus_token')||'',data:null,timer:null,busy:false,proxyCfg:null,barkFormInit:false,barkFormDirty:false};
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(msg,isErr){const t=$('#toast');t.textContent=msg;t.className='toast show'+(isErr?' err':'');clearTimeout(t._h);t._h=setTimeout(()=>t.className='toast',2600)}
 async function api(path,method='GET',body){
@@ -4418,10 +4731,11 @@ function fmtEpoch(ms){if(!ms)return '—';const d=new Date(ms);const p=n=>String
 function fmtRemain(sec){if(sec==null)return null;const s=Math.max(0,sec|0);const m=Math.floor(s/60);return m+'分'+String(s%60).padStart(2,'0')+'秒'}
 
 function render(){
-  const d=S.data||{},st=d.status||{},session=st.session,network=st.network,device=st.device,card=st.card,proxy=st.proxy,guard=st.dataGuard,loc=st.location;
+  const d=S.data||{},st=d.status||{},session=st.session,network=st.network,device=st.device,card=st.card,proxy=st.proxy,guard=st.dataGuard,loc=st.location,bark=st.bark;
   $('#gwPill').textContent=st.gateway==='running'?'网关运行中':'网关已停止';
   $('#gwPill').className='pill '+(st.gateway==='running'?'ok':'bad');
   if(guard){$('#guardPill').classList.remove('hide');$('#guardPill').textContent=guard.enabled?(guard.enforced?'流量卫士 · 已锁定':'流量卫士 · 待触发'):'流量卫士 · 关闭';$('#guardPill').className='pill '+(guard.enabled?(guard.enforced?'ok':'warn'):'')}
+  if(bark){$('#barkPill').classList.remove('hide');$('#barkPill').textContent='Bark · '+(bark.enabled?(bark.lastDeliveryError?'异常':'已开启'):'关闭');$('#barkPill').className='pill '+(bark.enabled?(bark.lastDeliveryError?'warn':'ok'):'')}
   if(proxy){$('#proxyPill').classList.remove('hide');$('#proxyPill').textContent='代理 · '+(proxy.enabled?(proxy.currentNode||'已启用'):'关闭');$('#proxyPill').className='pill '+(proxy.enabled?'ok':'')}
   if(loc){$('#locPill').classList.remove('hide');$('#locPill').textContent='定位 · '+(loc.injecting?(loc.label||'注入中'):'关闭');$('#locPill').className='pill '+(loc.injecting?'ok':'')}
 
@@ -4482,6 +4796,44 @@ function render(){
   subs.forEach(s=>{gb.push('<div class="kv"><span>SIM '+(s.slotIndex+1)+' 数据</span><b>'+(s.dataEnabled==null?'未知':(s.dataEnabled?'🟢 开启':'⚪ 关闭'))+(s.roamingEnabled?' · 漫游开启':'')+'</b></div>')});
   gb.push('<div class="row"><button data-act="guardToggle" class="'+(guard&&guard.enabled?'':'primary')+'">'+(guard&&guard.enabled?'关闭流量卫士':'启用流量卫士')+'</button><button data-act="guardApply" '+(caps.canEnforce?'':'disabled')+'>立即锁定当前卡</button></div>');
   $('#guardBox').innerHTML=gb.join('');
+
+  // bark: refresh live status on every poll, preserve user form draft across blur/polls
+  const barkBoxEl=$('#barkBox');
+  if(barkBoxEl){
+    const bk=bark||{};
+    const bks=[];
+    bks.push('<div class="kv"><span>状态</span><b>'+(bk.enabled?'🟢 已开启':'⚪ 未开启')+(bk.keyConfigured?' · Key已保存':' · 未配Key')+'</b></div>');
+    if(bk.lastDeliveryError)bks.push('<div class="kv"><span>最近状态</span><b style="color:var(--err)">失败 ('+esc(bk.lastDeliveryError)+')</b></div>');
+    else if(bk.lastDeliveryAtMillis)bks.push('<div class="kv"><span>最近推送</span><b>'+fmtEpoch(bk.lastDeliveryAtMillis)+'</b></div>');
+    const missingPerms=[];
+    if(bk.pushSms!==false&&bk.hasSmsPermission===false)missingPerms.push('短信');
+    if(bk.pushCalls!==false&&bk.hasCallPermission===false)missingPerms.push('电话');
+    if(missingPerms.length)bks.push('<div class="muted" style="color:var(--warn)">需在手机端补授权限：'+esc(missingPerms.join(' / '))+'</div>');
+    if(!S.barkFormInit){
+      barkBoxEl.innerHTML='<div id="barkStatus"></div><div id="barkForm"></div>';
+      S.barkFormInit=true;
+      S.barkFormDirty=false;
+    }
+    const statusEl=$('#barkStatus');
+    if(statusEl)statusEl.innerHTML=bks.join('');
+    const formEl=$('#barkForm');
+    if(formEl&&!S.barkFormDirty){
+      const bkf=[];
+      bkf.push('<label for="bFullUrl">粘贴完整 Bark 链接一键导入（可选，自动拆分地址与 Key）</label><input id="bFullUrl" type="password" placeholder="https://bark.example.com/MyDeviceKey">');
+      bkf.push('<label for="bUrl">Bark 服务器基础地址（支持自建与子路径）</label><input id="bUrl" value="'+esc(bk.serverUrl||'https://api.day.app')+'" placeholder="https://api.day.app">');
+      bkf.push('<label for="bKey">Device Key（'+(bk.keyConfigured?'已加密保存，换服务器需重填':'必填，或使用上方完整链接导入')+'）</label><input id="bKey" type="password" placeholder="'+(bk.keyConfigured?'••••••':'Device Key')+'">');
+      bkf.push('<label for="bGroup">通知分组（可选）</label><input id="bGroup" value="'+esc(bk.group||'eSIM-Matrix')+'" placeholder="eSIM-Matrix">');
+      bkf.push('<div class="row" style="font-size:.82rem;color:var(--muted)">'+
+        '<label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input id="bEn" type="checkbox" style="width:auto"'+(bk.enabled?' checked':'')+'>启用</label>'+
+        '<label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input id="bSms" type="checkbox" style="width:auto"'+(bk.pushSms!==false?' checked':'')+'>短信</label>'+
+        '<label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input id="bCall" type="checkbox" style="width:auto"'+(bk.pushCalls!==false?' checked':'')+'>来电</label>'+
+        '<label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input id="bSw" type="checkbox" style="width:auto"'+(bk.pushSwitch!==false?' checked':'')+'>切卡</label>'+
+        '<label style="display:inline-flex;align-items:center;gap:5px;margin:0"><input id="bBat" type="checkbox" style="width:auto"'+(bk.pushBattery!==false?' checked':'')+'>电量告警</label>'+
+        '</div>');
+      bkf.push('<div class="row"><button data-act="barkSave" class="primary">保存 Bark</button><button data-act="barkTest" '+(bk.keyConfigured?'':'disabled')+'>测试推送</button>'+(bk.keyConfigured?'<button data-act="barkClear" class="danger">清除</button>':'')+'</div>');
+      formEl.innerHTML=bkf.join('');
+    }
+  }
 
   // proxy
   const pb=[];
@@ -4589,6 +4941,30 @@ document.addEventListener('click',async ev=>{
   }
   if(act==='guardToggle')return run(()=>api('/api/v1/dataguard','POST',{enabled:!(S.data&&S.data.status&&S.data.status.dataGuard&&S.data.status.dataGuard.enabled)}),'流量卫士已更新');
   if(act==='guardApply')return run(()=>api('/api/v1/dataguard/apply','POST',{}),'已锁定当前卡数据');
+  if(act==='barkSave')return run(async()=>{
+    const fullUrl=$('#bFullUrl').value.trim();
+    const manualKey=$('#bKey').value.trim();
+    if(fullUrl&&manualKey)throw new Error('完整链接导入与手动填写 Device Key 不能同时使用');
+    const body={
+      enabled:$('#bEn').checked,
+      group:$('#bGroup').value.trim(),
+      pushSms:$('#bSms').checked,
+      pushCalls:$('#bCall').checked,
+      pushSwitch:$('#bSw').checked,
+      pushBattery:$('#bBat').checked
+    };
+    if(fullUrl){
+      body.fullUrl=fullUrl;
+    }else{
+      body.serverUrl=$('#bUrl').value.trim();
+      if(manualKey)body.deviceKey=manualKey;
+    }
+    const r=await api('/api/v1/bark','POST',body);
+    S.barkFormDirty=false;
+    return r;
+  },'Bark 配置已保存');
+  if(act==='barkTest')return run(()=>api('/api/v1/bark/test','POST',{}),'Bark 测试推送已发出');
+  if(act==='barkClear')return run(async()=>{const r=await api('/api/v1/bark','DELETE',{});S.barkFormDirty=false;return r;},'Bark 配置已清除');
   if(act==='proxyTest')return run(async()=>{const r=await api('/api/v1/proxy/test','POST',{controllerUrl:$('#pUrl').value,secret:$('#pSecret').value||undefined});toast(r.alive?('连接成功 · '+(r.version||'ok')):('连接失败 · '+(r.error||'')),!r.alive);return r});
   if(act==='proxySave')return run(async()=>{
     const body={enabled:true,controllerUrl:$('#pUrl').value,targetGroup:$('#pGroup').value};
@@ -4620,6 +4996,8 @@ $('#loginBtn').onclick=async()=>{
 };
 $('#token').addEventListener('keydown',e=>{if(e.key==='Enter')$('#loginBtn').click()});
 $('#refresh').onclick=()=>refresh();
+document.addEventListener('input',ev=>{if($('#barkForm')&&$('#barkForm').contains(ev.target))S.barkFormDirty=true});
+document.addEventListener('change',ev=>{if($('#barkForm')&&$('#barkForm').contains(ev.target))S.barkFormDirty=true});
 
 function startTimer(){
   if(S.timer)clearInterval(S.timer);

@@ -27,6 +27,14 @@ class SmsRelayPlugin :
         private val networkExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "sms-relay-network").apply { isDaemon = true }
         }
+        private val barkExecutor = java.util.concurrent.ThreadPoolExecutor(
+            1,
+            2,
+            30L,
+            java.util.concurrent.TimeUnit.SECONDS,
+            java.util.concurrent.LinkedBlockingQueue(64),
+            java.util.concurrent.ThreadPoolExecutor.AbortPolicy(),
+        )
 
         /** Only one resend sweep may be outstanding at a time. */
         private val retryInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -37,6 +45,7 @@ class SmsRelayPlugin :
     private var activityBinding: ActivityPluginBinding? = null
     private var methodChannel: MethodChannel? = null
     private var pendingPermissionResult: MethodChannel.Result? = null
+    private var pendingPermissionRequiresCall: Boolean = false
 
     private val permissionResultListener =
         object : PluginRegistry.RequestPermissionsResultListener {
@@ -46,12 +55,18 @@ class SmsRelayPlugin :
                 grantResults: IntArray,
             ): Boolean {
                 if (requestCode != REQUEST_SMS_PERMISSION) return false
-                val smsIdx = permissions.indexOf(Manifest.permission.RECEIVE_SMS)
-                val granted = if (smsIdx >= 0 && smsIdx < grantResults.size) {
-                    grantResults[smsIdx] == PackageManager.PERMISSION_GRANTED
+                val targetPerm = if (pendingPermissionRequiresCall) {
+                    Manifest.permission.READ_PHONE_STATE
+                } else {
+                    Manifest.permission.RECEIVE_SMS
+                }
+                val idx = permissions.indexOf(targetPerm)
+                val granted = if (idx >= 0 && idx < grantResults.size) {
+                    grantResults[idx] == PackageManager.PERMISSION_GRANTED
                 } else {
                     grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
                 }
+                pendingPermissionRequiresCall = false
                 pendingPermissionResult?.success(granted)
                 pendingPermissionResult = null
                 return true
@@ -69,9 +84,14 @@ class SmsRelayPlugin :
         when (call.method) {
             "isAvailable" -> result.success(isAvailable())
             "hasPermission" -> result.success(hasSmsPermission())
-            "requestPermission" -> requestPermission(result)
+            "hasCallPermission" -> result.success(hasCallPermission())
+            "requestPermission" -> requestPermission(call, result)
             "loadConfiguration" -> loadConfiguration(result)
             "saveConfiguration" -> saveConfiguration(call, result)
+            "saveBarkConfiguration" -> saveBarkConfiguration(call, result)
+            "testBark" -> testBark(result)
+            "clearBarkConfiguration" -> clearBarkConfiguration(result)
+            "sendBarkNotification" -> sendBarkNotification(call, result)
             "discoverTelegramChat" -> discoverTelegramChat(call, result)
             "testTelegram" -> testTelegram(result)
             "testWebhook" -> testWebhook(result)
@@ -156,12 +176,22 @@ class SmsRelayPlugin :
                 PackageManager.PERMISSION_GRANTED
     }
 
-    private fun requestPermission(result: MethodChannel.Result) {
+    private fun hasCallPermission(): Boolean {
+        val context = appContext ?: return false
+        return isGatewayAvailable() &&
+            context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) ==
+                PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestPermission(call: MethodCall, result: MethodChannel.Result) {
         if (!isAvailable()) {
             result.error("unsupported", "SMS relay is not included in this app variant", null)
             return
         }
-        if (hasSmsPermission()) {
+        val requireCall = call.argument<Boolean>("requireCall") == true
+        val requireSms = call.argument<Boolean>("requireSms") ?: !requireCall
+        val alreadySatisfied = (!requireSms || hasSmsPermission()) && (!requireCall || hasCallPermission())
+        if (alreadySatisfied) {
             result.success(true)
             return
         }
@@ -174,13 +204,16 @@ class SmsRelayPlugin :
             result.error("permission_request_pending", "A permission request is already active", null)
             return
         }
+        pendingPermissionRequiresCall = requireCall && !requireSms
         pendingPermissionResult = result
         val perms = mutableListOf(
             Manifest.permission.RECEIVE_SMS,
             Manifest.permission.READ_SMS,
-            Manifest.permission.READ_PHONE_STATE,
-            Manifest.permission.READ_CALL_LOG,
         )
+        if (isGatewayAvailable()) {
+            perms.add(Manifest.permission.READ_PHONE_STATE)
+            perms.add(Manifest.permission.READ_CALL_LOG)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -211,6 +244,19 @@ class SmsRelayPlugin :
                     "telegramTokenConfigured" to !settings.telegramToken.isNullOrBlank(),
                     "lastDeliveryAtMillis" to settings.lastDeliveryAtMillis,
                     "lastDeliveryError" to settings.lastDeliveryError,
+                    "barkEnabled" to settings.barkEnabled,
+                    "barkServerUrl" to (settings.barkServerUrl ?: BarkPushClient.DEFAULT_SERVER_URL),
+                    "barkKeyConfigured" to !settings.barkDeviceKey.isNullOrBlank(),
+                    "barkGroup" to (settings.barkGroup ?: BarkPushClient.DEFAULT_GROUP),
+                    "barkPushSms" to settings.barkPushSms,
+                    "barkPushCalls" to settings.barkPushCalls,
+                    "barkPushSwitch" to settings.barkPushSwitch,
+                    "barkPushBattery" to settings.barkPushBattery,
+                    "barkLastDeliveryAtMillis" to settings.barkLastDeliveryAtMillis,
+                    "barkLastDeliveryError" to settings.barkLastDeliveryError,
+                    "gatewayAvailable" to isGatewayAvailable(),
+                    "hasSmsPermission" to hasSmsPermission(),
+                    "hasCallPermission" to hasCallPermission(),
                 ),
             )
         } catch (_: Exception) {
@@ -232,16 +278,7 @@ class SmsRelayPlugin :
         try {
             SmsRelayStore.save(appContext!!, mode, endpoint, telegramChatId, cfChannelId, token, enabled)
             if (isGatewayAvailable()) {
-                val updatedSms = SmsRelayStore.load(appContext!!)
-                val hasTelegramControl = !updatedSms.telegramToken.isNullOrBlank() &&
-                    !updatedSms.telegramChatId.isNullOrBlank()
-                val hasWebhookControl = !updatedSms.webhookEndpoint.isNullOrBlank() &&
-                    !updatedSms.webhookToken.isNullOrBlank()
-                if (enabled || hasTelegramControl || hasWebhookControl) {
-                    RemoteGatewayForegroundService.start(appContext!!)
-                } else if (!SmsRelayStore.loadGateway(appContext!!).enabled) {
-                    RemoteGatewayForegroundService.stop(appContext!!)
-                }
+                syncForegroundServiceState(appContext!!)
             }
             result.success(null)
         } catch (error: IllegalArgumentException) {
@@ -260,6 +297,219 @@ class SmsRelayPlugin :
             result.error(code, code, null)
         } catch (_: Exception) {
             result.error("storage_error", "SMS relay settings could not be saved", null)
+        }
+    }
+
+    private fun syncForegroundServiceState(context: Context) {
+        val updatedSms = SmsRelayStore.load(context)
+        val hasTelegramControl = !updatedSms.telegramToken.isNullOrBlank() &&
+            !updatedSms.telegramChatId.isNullOrBlank()
+        val hasWebhookControl = !updatedSms.webhookEndpoint.isNullOrBlank() &&
+            !updatedSms.webhookToken.isNullOrBlank()
+        val shouldRun = updatedSms.enabled ||
+            updatedSms.barkEnabled ||
+            hasTelegramControl ||
+            hasWebhookControl ||
+            SmsRelayStore.loadGateway(context).enabled
+        if (shouldRun) {
+            RemoteGatewayForegroundService.start(context)
+        } else {
+            RemoteGatewayForegroundService.stop(context)
+        }
+    }
+
+    private fun saveBarkConfiguration(call: MethodCall, result: MethodChannel.Result) {
+        if (!isAvailable()) {
+            result.error("unsupported", "SMS relay is not included in this app variant", null)
+            return
+        }
+        val enabled = call.argument<Boolean>("enabled") ?: false
+        val serverUrl = call.argument<String>("serverUrl")
+        val deviceKey = call.argument<String>("deviceKey")
+        val fullUrl = call.argument<String>("fullUrl")
+        val group = call.argument<String>("group")
+        val pushSms = call.argument<Boolean>("pushSms") ?: true
+        val pushCalls = call.argument<Boolean>("pushCalls") ?: true
+        val pushSwitch = call.argument<Boolean>("pushSwitch") ?: true
+        val pushBattery = call.argument<Boolean>("pushBattery") ?: true
+        try {
+            SmsRelayStore.saveBark(
+                context = appContext!!,
+                enabled = enabled,
+                rawServerUrl = serverUrl,
+                rawDeviceKey = deviceKey,
+                rawFullUrl = fullUrl,
+                rawGroup = group,
+                pushSms = pushSms,
+                pushCalls = pushCalls,
+                pushSwitch = pushSwitch,
+                pushBattery = pushBattery,
+            )
+            if (isGatewayAvailable()) {
+                syncForegroundServiceState(appContext!!)
+            }
+            result.success(null)
+        } catch (error: IllegalArgumentException) {
+            val code = error.message?.takeIf {
+                it in setOf(
+                    "invalid_endpoint",
+                    "https_required",
+                    "invalid_bark_key",
+                    "bark_key_required",
+                    "bark_input_conflict",
+                    "token_too_large",
+                )
+            } ?: "invalid_config"
+            result.error(code, code, null)
+        } catch (_: Exception) {
+            result.error("storage_error", "Bark settings could not be saved", null)
+        }
+    }
+
+    private fun testBark(result: MethodChannel.Result) {
+        if (!isAvailable()) {
+            result.error("unsupported", "SMS relay is not included in this app variant", null)
+            return
+        }
+        val context = appContext ?: run {
+            result.error("unavailable", "SMS relay is not ready", null)
+            return
+        }
+        val settings = try {
+            SmsRelayStore.load(context)
+        } catch (_: Exception) {
+            result.error("settings_unavailable", "SMS relay settings could not be read", null)
+            return
+        }
+        if (!settings.hasBarkCredentials) {
+            result.error("bark_config_required", "Save a Bark server URL and Device Key first", null)
+            return
+        }
+        val expectedGen = settings.barkConfigGeneration
+        try {
+            barkExecutor.execute {
+                val live = runCatching { SmsRelayStore.load(context) }.getOrNull()
+                if (live == null || !live.hasBarkCredentials || live.barkConfigGeneration != expectedGen) {
+                    Handler(Looper.getMainLooper()).post {
+                        result.error("bark_config_changed", "Bark configuration changed before test ran", null)
+                    }
+                    return@execute
+                }
+                val err = BarkPushClient.sendTestMessage(live.barkServerUrl!!, live.barkDeviceKey!!, live.barkGroup)
+                SmsRelayStore.recordBarkDelivery(context, err == null, err, expectedGeneration = expectedGen)
+                if (err == null) {
+                    SmsRelayStore.recordDelivery(
+                        context,
+                        delivered = true,
+                        sender = "eSIM-Matrix Bark 测试",
+                        body = "这是一条来自 eSIM-Matrix 的 Bark 推送连通性测试消息（示例验证码：888666）。",
+                        mode = SmsRelayMode.BARK,
+                    )
+                    Handler(Looper.getMainLooper()).post { result.success(true) }
+                } else {
+                    Handler(Looper.getMainLooper()).post { result.error(err, err, null) }
+                }
+            }
+        } catch (_: Exception) {
+            result.error("queue_unavailable", "Request could not be queued", null)
+        }
+    }
+
+    private fun clearBarkConfiguration(result: MethodChannel.Result) {
+        if (!isAvailable()) {
+            result.error("unsupported", "SMS relay is not included in this app variant", null)
+            return
+        }
+        try {
+            SmsRelayStore.clearBark(appContext!!)
+            if (isGatewayAvailable()) {
+                syncForegroundServiceState(appContext!!)
+            }
+            result.success(null)
+        } catch (_: Exception) {
+            result.error("storage_error", "Bark settings could not be cleared", null)
+        }
+    }
+
+    private fun sendBarkNotification(call: MethodCall, result: MethodChannel.Result) {
+        if (!isAvailable()) {
+            result.success(false)
+            return
+        }
+        val context = appContext ?: run {
+            result.success(false)
+            return
+        }
+        val settings = runCatching { SmsRelayStore.load(context) }.getOrNull() ?: run {
+            result.success(false)
+            return
+        }
+        if (!settings.barkEnabled || !settings.hasBarkCredentials) {
+            result.success(false)
+            return
+        }
+        val category = call.argument<String>("category")?.trim()?.lowercase().orEmpty()
+        fun isCategoryAllowed(cfg: SmsRelaySettings): Boolean = when (category) {
+            "sms" -> cfg.barkPushSms
+            "call" -> cfg.barkPushCalls
+            "switch" -> cfg.barkPushSwitch
+            "battery" -> cfg.barkPushBattery
+            else -> true
+        }
+        if (!isCategoryAllowed(settings)) {
+            result.success(false)
+            return
+        }
+        val title = call.argument<String>("title")?.trim().orEmpty()
+        val body = call.argument<String>("body")?.trim().orEmpty()
+        if (title.isEmpty() && body.isEmpty()) {
+            result.success(false)
+            return
+        }
+        val subtitle = call.argument<String>("subtitle")
+        val explicitGroup = call.argument<String>("group")?.trim().takeIf { !it.isNullOrEmpty() }
+        val level = call.argument<String>("level") ?: "active"
+        val copy = call.argument<String>("copy")
+        val autoCopy = call.argument<Boolean>("autoCopy") ?: false
+        val isCall = call.argument<Boolean>("call") ?: false
+        val expectedGen = settings.barkConfigGeneration
+
+        try {
+            barkExecutor.execute {
+                val live = runCatching { SmsRelayStore.load(context) }.getOrNull()
+                if (live == null || !live.barkEnabled || !live.hasBarkCredentials ||
+                    !isCategoryAllowed(live) || live.barkConfigGeneration != expectedGen
+                ) {
+                    Handler(Looper.getMainLooper()).post { result.success(false) }
+                    return@execute
+                }
+                val baseGroup = BarkPushClient.normalizeGroup(live.barkGroup)
+                val groupSuffix = explicitGroup
+                    ?: when (category) {
+                        "sms" -> "短信"
+                        "call" -> "来电"
+                        "switch" -> "切卡"
+                        "battery" -> "设备告警"
+                        else -> null
+                    }
+                val fullGroup = if (groupSuffix != null) "$baseGroup · $groupSuffix" else baseGroup
+                val err = BarkPushClient.sendNotification(
+                    serverUrl = live.barkServerUrl!!,
+                    deviceKey = live.barkDeviceKey!!,
+                    group = fullGroup,
+                    title = title,
+                    body = body,
+                    subtitle = subtitle,
+                    level = level,
+                    copy = copy,
+                    autoCopy = autoCopy,
+                    call = isCall,
+                )
+                SmsRelayStore.recordBarkDelivery(context, err == null, err, expectedGeneration = expectedGen)
+                Handler(Looper.getMainLooper()).post { result.success(err == null) }
+            }
+        } catch (_: Exception) {
+            result.success(false)
         }
     }
 
@@ -322,6 +572,16 @@ class SmsRelayPlugin :
                     "telegramChatId" to sms.telegramChatId,
                     "webhookEndpoint" to sms.webhookEndpoint,
                     "webhookToken" to sms.webhookToken,
+                    "barkEnabled" to sms.barkEnabled,
+                    "barkServerUrl" to (sms.barkServerUrl ?: BarkPushClient.DEFAULT_SERVER_URL),
+                    "barkKeyConfigured" to !sms.barkDeviceKey.isNullOrBlank(),
+                    "barkGroup" to (sms.barkGroup ?: BarkPushClient.DEFAULT_GROUP),
+                    "barkPushSms" to sms.barkPushSms,
+                    "barkPushCalls" to sms.barkPushCalls,
+                    "barkPushSwitch" to sms.barkPushSwitch,
+                    "barkPushBattery" to sms.barkPushBattery,
+                    "barkLastDeliveryAtMillis" to sms.barkLastDeliveryAtMillis,
+                    "barkLastDeliveryError" to sms.barkLastDeliveryError,
                     "canScheduleExactAlarms" to canScheduleExactAlarms(),
                 ),
             )
@@ -415,7 +675,7 @@ class SmsRelayPlugin :
         try {
             SmsRelayStore.setGatewayEnabled(context, false)
             GatewayAlarm.cancel(context)
-            RemoteGatewayForegroundService.stop(context)
+            syncForegroundServiceState(context)
             result.success(null)
         } catch (_: Exception) {
             result.error("stop_failed", "Gateway could not be stopped", null)
@@ -460,7 +720,7 @@ class SmsRelayPlugin :
         try {
             GatewayAlarm.cancel(appContext!!)
             SmsRelayStore.clearGatewayToken(appContext!!)
-            RemoteGatewayForegroundService.stop(appContext!!)
+            syncForegroundServiceState(appContext!!)
             result.success(null)
         } catch (_: Exception) {
             result.error("storage_error", "API token could not be removed", null)
@@ -630,8 +890,8 @@ class SmsRelayPlugin :
         }
         try {
             SmsRelayStore.clearToken(appContext!!)
-            if (isGatewayAvailable() && !SmsRelayStore.loadGateway(appContext!!).enabled) {
-                RemoteGatewayForegroundService.stop(appContext!!)
+            if (isGatewayAvailable()) {
+                syncForegroundServiceState(appContext!!)
             }
             result.success(null)
         } catch (_: Exception) {

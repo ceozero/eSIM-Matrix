@@ -45,7 +45,7 @@ void main() {
         ),
       ]);
       service = RemoteGatewayService(
-        smsRelay: const FakeSmsRelay(),
+        smsRelay: FakeSmsRelay(),
         profiles: mockProfiles,
       );
       await service.start();
@@ -133,7 +133,7 @@ void main() {
       await service.stop();
       await mockProfiles.enableProfile('8901000000000000002');
       await prefs.setString('remote_gateway.session.v1', session);
-      service = RemoteGatewayService(smsRelay: const FakeSmsRelay(), profiles: mockProfiles);
+      service = RemoteGatewayService(smsRelay: FakeSmsRelay(), profiles: mockProfiles);
       await service.start();
       await Future<void>.delayed(Duration.zero);
 
@@ -469,7 +469,7 @@ void main() {
     test('automatic fallback retries after a transient enableProfile failure', () async {
       await service.stop();
       service = RemoteGatewayService(
-        smsRelay: const FakeSmsRelay(),
+        smsRelay: FakeSmsRelay(),
         profiles: mockProfiles,
         autoRevertRetryBackoffs: const [Duration(milliseconds: 25)],
       );
@@ -501,7 +501,7 @@ void main() {
         '"defaultAlias":"Default eSIM (+86)","readerId":"reader_0","deadlineEpochMillis":0}',
       );
       service = RemoteGatewayService(
-        smsRelay: const FakeSmsRelay(),
+        smsRelay: FakeSmsRelay(),
         profiles: mockProfiles,
       );
       await service.start();
@@ -537,20 +537,178 @@ void main() {
         )),
       );
     });
+
+    test('dispatches Bark notifications for card switches, ready, revert, and battery alerts', () async {
+      await service.stop();
+      final spyRelay = FakeSmsRelay();
+      service = RemoteGatewayService(
+        smsRelay: spyRelay,
+        profiles: mockProfiles,
+      );
+      await service.start();
+      await service.setDefaultProfile();
+
+      await service.switchProfile('8901000000000000002', duration: const Duration(minutes: 5));
+      expect(
+        spyRelay.barkCalls.any((c) => c['category'] == 'switch' && '${c['title']}'.contains('已切卡')),
+        isTrue,
+      );
+
+      mockProfiles.emitNetwork(
+        const NetworkStatusUpdate(
+          error: null,
+          subscriptions: [
+            NetworkStatusSubscription(
+              subscriptionId: 2,
+              slotIndex: 1,
+              displayName: 'Roaming SIM',
+              carrierName: 'Elisa',
+              serviceState: 0,
+              roaming: true,
+              signalDbm: -75,
+              signalLevel: 4,
+              error: null,
+            ),
+          ],
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        spyRelay.barkCalls.any((c) => c['category'] == 'switch' && '${c['title']}'.contains('切卡就绪')),
+        isTrue,
+      );
+
+      await service.revertProfile();
+      expect(
+        spyRelay.barkCalls.any((c) => c['category'] == 'switch' && '${c['title']}'.contains('切回默认主卡')),
+        isTrue,
+      );
+
+      await service.notifyLocalProfileSwitch(
+        iccid: '8901000000000000002',
+        alias: 'Test Inactive (+1)',
+        enabled: true,
+      );
+      expect(
+        spyRelay.barkCalls.any((c) => c['category'] == 'switch' && '${c['title']}'.contains('本机切卡')),
+        isTrue,
+      );
+
+      // Power disconnect + low battery + high temperature in one sample all fire independently
+      spyRelay.nextHealth = const DeviceHealthStatus(
+        batteryPercent: 80,
+        charging: true,
+        powerSource: 'AC',
+        temperatureCelsius: 30.0,
+        networkType: 'Wi-Fi',
+      );
+      await service.checkDeviceHealthAlertsForTesting();
+
+      spyRelay.nextHealth = const DeviceHealthStatus(
+        batteryPercent: 15,
+        charging: false,
+        powerSource: 'Battery',
+        temperatureCelsius: 47.2,
+        networkType: 'Wi-Fi',
+      );
+      await service.checkDeviceHealthAlertsForTesting();
+      expect(
+        spyRelay.barkCalls.any((c) => c['category'] == 'battery' && '${c['title']}'.contains('断电告警')),
+        isTrue,
+      );
+      expect(
+        spyRelay.barkCalls.any((c) => c['category'] == 'battery' && '${c['title']}'.contains('低电量告警')),
+        isTrue,
+      );
+      expect(
+        spyRelay.barkCalls.any((c) => c['category'] == 'battery' && '${c['title']}'.contains('高温告警')),
+        isTrue,
+      );
+
+      // Manual revert failure also fires a Bark switch failure alert
+      await service.switchProfile('8901000000000000002');
+      mockProfiles.failNextEnable = true;
+      await expectLater(service.revertProfile(), throwsA(isA<StateError>()));
+      expect(
+        spyRelay.barkCalls.any((c) => c['category'] == 'switch' && '${c['title']}'.contains('切回主卡失败')),
+        isTrue,
+      );
+    });
+
+    test('Bark-only resume starts lightweight health monitor without enabling remote gateway', () async {
+      await service.stop();
+      final barkOnlyRelay = FakeSmsRelay(
+        gatewayEnabled: false,
+        barkEnabled: true,
+        barkKeyConfigured: true,
+      );
+      service = RemoteGatewayService(
+        smsRelay: barkOnlyRelay,
+        profiles: mockProfiles,
+      );
+      await service.resumeIfEnabled();
+      expect(service.isRunning, isFalse);
+      expect(service.isBarkHealthMonitorRunning, isTrue);
+      expect(barkOnlyRelay.startGatewayCalls, 0);
+      await service.stop();
+      expect(service.isBarkHealthMonitorRunning, isFalse);
+    });
   });
 }
 
 class FakeSmsRelay extends SmsRelayService {
-  const FakeSmsRelay() : super();
+  FakeSmsRelay({
+    this.gatewayEnabled = true,
+    this.barkEnabled = false,
+    this.barkKeyConfigured = false,
+  }) : super();
+
+  final bool gatewayEnabled;
+  final bool barkEnabled;
+  final bool barkKeyConfigured;
+  int startGatewayCalls = 0;
+  final List<Map<String, Object?>> barkCalls = <Map<String, Object?>>[];
+  DeviceHealthStatus nextHealth = const DeviceHealthStatus(
+    batteryPercent: 96,
+    charging: true,
+    powerSource: 'AC',
+    temperatureCelsius: 31.2,
+    networkType: 'Wi-Fi',
+  );
+
+  @override
+  Future<SmsRelayConfiguration> loadConfiguration() async =>
+      SmsRelayConfiguration(
+        mode: SmsRelayMode.telegram,
+        enabled: false,
+        endpoint: null,
+        telegramChatId: null,
+        cfChannelId: null,
+        tokenConfigured: false,
+        webhookTokenConfigured: false,
+        telegramTokenConfigured: false,
+        cfTokenConfigured: false,
+        lastDeliveryAtMillis: null,
+        lastDeliveryError: null,
+        barkEnabled: barkEnabled,
+        barkKeyConfigured: barkKeyConfigured,
+      );
+
   @override
   Future<RemoteGatewayConfiguration> loadGatewayConfiguration() async {
-    return const RemoteGatewayConfiguration(
-      enabled: true,
-      apiToken: 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG',
+    return RemoteGatewayConfiguration(
+      enabled: gatewayEnabled,
+      apiToken: gatewayEnabled ? 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG' : null,
       telegramToken: null,
       telegramChatId: null,
+      barkEnabled: barkEnabled,
+      barkKeyConfigured: barkKeyConfigured,
       canScheduleExactAlarms: false,
     );
+  }
+  @override
+  Future<void> startGateway() async {
+    startGatewayCalls++;
   }
   @override
   Future<void> stopGateway() async {}
@@ -561,13 +719,32 @@ class FakeSmsRelay extends SmsRelayService {
   @override
   Future<int> retryFailedHistory({String? id}) async => 1;
   @override
-  Future<DeviceHealthStatus> getDeviceHealth() async => const DeviceHealthStatus(
-    batteryPercent: 96,
-    charging: true,
-    powerSource: 'AC',
-    temperatureCelsius: 31.2,
-    networkType: 'Wi-Fi',
-  );
+  Future<DeviceHealthStatus> getDeviceHealth() async => nextHealth;
+  @override
+  Future<bool> sendBarkNotification({
+    required String category,
+    required String title,
+    required String body,
+    String? subtitle,
+    String? group,
+    String level = 'active',
+    String? copy,
+    bool autoCopy = false,
+    bool call = false,
+  }) async {
+    barkCalls.add({
+      'category': category,
+      'title': title,
+      'body': body,
+      'subtitle': subtitle,
+      'group': group,
+      'level': level,
+      'copy': copy,
+      'autoCopy': autoCopy,
+      'call': call,
+    });
+    return true;
+  }
 }
 
 class MockProfileControl implements RemoteProfileControl {

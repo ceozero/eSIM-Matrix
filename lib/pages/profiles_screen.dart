@@ -2656,6 +2656,15 @@ class _ProfilesScreenState extends State<ProfilesScreen>
             context,
           ).showSnackBar(SnackBar(content: Text(l10n.seHalStateChanged)));
         }
+        unawaited(
+          RemoteGatewayService.instance
+              .notifyLocalProfileSwitch(
+                iccid: p.iccid,
+                alias: p.displayName,
+                enabled: enable,
+              )
+              .catchError((Object _) {}),
+        );
       } catch (e) {
         final errorStr = e.toString();
         if (!mounted) return;
@@ -2907,6 +2916,15 @@ class _ProfilesScreenState extends State<ProfilesScreen>
               .catchError((Object _) => false),
         );
       }
+      unawaited(
+        RemoteGatewayService.instance
+            .notifyLocalProfileSwitch(
+              iccid: p.iccid,
+              alias: p.displayName,
+              enabled: enable,
+            )
+            .catchError((Object _) {}),
+      );
     } catch (e) {
       if (isOmapiSessionCorruptedError(e)) {
         // OMAPI is unusable until the device reboots, so offer no retry.

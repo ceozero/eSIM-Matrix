@@ -26,7 +26,7 @@ internal class GatewayBootReceiver : BroadcastReceiver() {
         val shouldStart = runCatching {
             val gateway = SmsRelayStore.loadGateway(context)
             val sms = SmsRelayStore.load(context)
-            gateway.enabled || sms.enabled ||
+            gateway.enabled || sms.enabled || sms.barkEnabled ||
                 (!sms.telegramToken.isNullOrBlank() && !sms.telegramChatId.isNullOrBlank())
         }.getOrDefault(true)
 

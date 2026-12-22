@@ -4,6 +4,7 @@ class SmsRelayMode {
   static const String webhook = 'webhook';
   static const String telegram = 'telegram';
   static const String cfWorker = 'cf_worker';
+  static const String bark = 'bark';
 }
 
 class SmsRelayConfiguration {
@@ -20,6 +21,19 @@ class SmsRelayConfiguration {
     required this.cfTokenConfigured,
     required this.lastDeliveryAtMillis,
     required this.lastDeliveryError,
+    this.barkEnabled = false,
+    this.barkServerUrl = 'https://api.day.app',
+    this.barkKeyConfigured = false,
+    this.barkGroup = 'eSIM-Matrix',
+    this.barkPushSms = true,
+    this.barkPushCalls = true,
+    this.barkPushSwitch = true,
+    this.barkPushBattery = true,
+    this.barkLastDeliveryAtMillis,
+    this.barkLastDeliveryError,
+    this.gatewayAvailable = true,
+    this.hasSmsPermission = true,
+    this.hasCallPermission = true,
   });
   factory SmsRelayConfiguration.fromPlatform(Object? value) {
     if (value is! Map) {
@@ -44,6 +58,10 @@ class SmsRelayConfiguration {
     final cfChannelId = map['cfChannelId'];
     final lastDeliveryAtMillis = map['lastDeliveryAtMillis'];
     final lastDeliveryError = map['lastDeliveryError'];
+    final barkServerUrl = map['barkServerUrl'];
+    final barkGroup = map['barkGroup'];
+    final barkLastDeliveryAtMillis = map['barkLastDeliveryAtMillis'];
+    final barkLastDeliveryError = map['barkLastDeliveryError'];
     final mode = switch (map['mode']) {
       SmsRelayMode.telegram => SmsRelayMode.telegram,
       SmsRelayMode.cfWorker => SmsRelayMode.cfWorker,
@@ -64,6 +82,27 @@ class SmsRelayConfiguration {
           ? lastDeliveryAtMillis
           : null,
       lastDeliveryError: lastDeliveryError is String ? lastDeliveryError : null,
+      barkEnabled: map['barkEnabled'] == true,
+      barkServerUrl: barkServerUrl is String && barkServerUrl.isNotEmpty
+          ? barkServerUrl
+          : 'https://api.day.app',
+      barkKeyConfigured: map['barkKeyConfigured'] == true,
+      barkGroup: barkGroup is String && barkGroup.isNotEmpty
+          ? barkGroup
+          : 'eSIM-Matrix',
+      barkPushSms: map['barkPushSms'] != false,
+      barkPushCalls: map['barkPushCalls'] != false,
+      barkPushSwitch: map['barkPushSwitch'] != false,
+      barkPushBattery: map['barkPushBattery'] != false,
+      barkLastDeliveryAtMillis: barkLastDeliveryAtMillis is int
+          ? barkLastDeliveryAtMillis
+          : null,
+      barkLastDeliveryError: barkLastDeliveryError is String
+          ? barkLastDeliveryError
+          : null,
+      gatewayAvailable: map['gatewayAvailable'] != false,
+      hasSmsPermission: map['hasSmsPermission'] != false,
+      hasCallPermission: map['hasCallPermission'] != false,
     );
   }
 
@@ -79,6 +118,35 @@ class SmsRelayConfiguration {
   final bool cfTokenConfigured;
   final int? lastDeliveryAtMillis;
   final String? lastDeliveryError;
+  final bool barkEnabled;
+  final String barkServerUrl;
+  final bool barkKeyConfigured;
+  final String barkGroup;
+  final bool barkPushSms;
+  final bool barkPushCalls;
+  final bool barkPushSwitch;
+  final bool barkPushBattery;
+  final int? barkLastDeliveryAtMillis;
+  final String? barkLastDeliveryError;
+  final bool gatewayAvailable;
+  final bool hasSmsPermission;
+  final bool hasCallPermission;
+
+  Map<String, Object?> barkToJson() => {
+    'enabled': barkEnabled,
+    'serverUrl': barkServerUrl,
+    'keyConfigured': barkKeyConfigured,
+    'group': barkGroup,
+    'pushSms': barkPushSms,
+    'pushCalls': barkPushCalls,
+    'pushSwitch': barkPushSwitch,
+    'pushBattery': barkPushBattery,
+    'lastDeliveryAtMillis': barkLastDeliveryAtMillis,
+    'lastDeliveryError': barkLastDeliveryError,
+    'gatewayAvailable': gatewayAvailable,
+    'hasSmsPermission': hasSmsPermission,
+    'hasCallPermission': hasCallPermission,
+  };
 }
 
 class TelegramPrivateChat {
@@ -109,6 +177,16 @@ class RemoteGatewayConfiguration {
     required this.telegramChatId,
     this.webhookEndpoint,
     this.webhookToken,
+    this.barkEnabled = false,
+    this.barkServerUrl = 'https://api.day.app',
+    this.barkKeyConfigured = false,
+    this.barkGroup = 'eSIM-Matrix',
+    this.barkPushSms = true,
+    this.barkPushCalls = true,
+    this.barkPushSwitch = true,
+    this.barkPushBattery = true,
+    this.barkLastDeliveryAtMillis,
+    this.barkLastDeliveryError,
     required this.canScheduleExactAlarms,
   });
 
@@ -125,6 +203,10 @@ class RemoteGatewayConfiguration {
       );
     }
     final map = Map<Object?, Object?>.from(value);
+    final barkServerUrl = map['barkServerUrl'];
+    final barkGroup = map['barkGroup'];
+    final barkLastDeliveryAtMillis = map['barkLastDeliveryAtMillis'];
+    final barkLastDeliveryError = map['barkLastDeliveryError'];
     return RemoteGatewayConfiguration(
       enabled: map['enabled'] == true,
       apiToken: map['apiToken'] is String ? map['apiToken'] as String : null,
@@ -140,6 +222,24 @@ class RemoteGatewayConfiguration {
       webhookToken: map['webhookToken'] is String
           ? map['webhookToken'] as String
           : null,
+      barkEnabled: map['barkEnabled'] == true,
+      barkServerUrl: barkServerUrl is String && barkServerUrl.isNotEmpty
+          ? barkServerUrl
+          : 'https://api.day.app',
+      barkKeyConfigured: map['barkKeyConfigured'] == true,
+      barkGroup: barkGroup is String && barkGroup.isNotEmpty
+          ? barkGroup
+          : 'eSIM-Matrix',
+      barkPushSms: map['barkPushSms'] != false,
+      barkPushCalls: map['barkPushCalls'] != false,
+      barkPushSwitch: map['barkPushSwitch'] != false,
+      barkPushBattery: map['barkPushBattery'] != false,
+      barkLastDeliveryAtMillis: barkLastDeliveryAtMillis is int
+          ? barkLastDeliveryAtMillis
+          : null,
+      barkLastDeliveryError: barkLastDeliveryError is String
+          ? barkLastDeliveryError
+          : null,
       canScheduleExactAlarms: map['canScheduleExactAlarms'] == true,
     );
   }
@@ -150,7 +250,30 @@ class RemoteGatewayConfiguration {
   final String? telegramChatId;
   final String? webhookEndpoint;
   final String? webhookToken;
+  final bool barkEnabled;
+  final String barkServerUrl;
+  final bool barkKeyConfigured;
+  final String barkGroup;
+  final bool barkPushSms;
+  final bool barkPushCalls;
+  final bool barkPushSwitch;
+  final bool barkPushBattery;
+  final int? barkLastDeliveryAtMillis;
+  final String? barkLastDeliveryError;
   final bool canScheduleExactAlarms;
+
+  Map<String, Object?> barkToJson() => {
+    'enabled': barkEnabled,
+    'serverUrl': barkServerUrl,
+    'keyConfigured': barkKeyConfigured,
+    'group': barkGroup,
+    'pushSms': barkPushSms,
+    'pushCalls': barkPushCalls,
+    'pushSwitch': barkPushSwitch,
+    'pushBattery': barkPushBattery,
+    'lastDeliveryAtMillis': barkLastDeliveryAtMillis,
+    'lastDeliveryError': barkLastDeliveryError,
+  };
 }
 
 class DeviceHealthStatus {
@@ -224,6 +347,7 @@ class SmsHistoryEntry {
       mode: switch (map['mode']) {
         SmsRelayMode.webhook => SmsRelayMode.webhook,
         SmsRelayMode.cfWorker => SmsRelayMode.cfWorker,
+        SmsRelayMode.bark => SmsRelayMode.bark,
         _ => SmsRelayMode.telegram,
       },
       delivered: map['delivered'] != false,
@@ -254,8 +378,18 @@ class SmsRelayService {
   Future<bool> hasPermission() async =>
       await _channel.invokeMethod<bool>('hasPermission') ?? false;
 
-  Future<bool> requestPermission() async =>
-      await _channel.invokeMethod<bool>('requestPermission') ?? false;
+  Future<bool> hasCallPermission() async =>
+      await _channel.invokeMethod<bool>('hasCallPermission') ?? false;
+
+  Future<bool> requestPermission({
+    bool requireSms = true,
+    bool requireCall = false,
+  }) async =>
+      await _channel.invokeMethod<bool>('requestPermission', {
+        'requireSms': requireSms,
+        'requireCall': requireCall,
+      }) ??
+      false;
 
   Future<SmsRelayConfiguration> loadConfiguration() async =>
       SmsRelayConfiguration.fromPlatform(
@@ -299,6 +433,62 @@ class SmsRelayService {
 
   Future<void> testCfWorker() async {
     await _channel.invokeMethod<bool>('testCfWorker');
+  }
+
+  Future<void> saveBarkConfiguration({
+    required bool enabled,
+    String? serverUrl,
+    String? deviceKey,
+    String? fullUrl,
+    String? group,
+    bool pushSms = true,
+    bool pushCalls = true,
+    bool pushSwitch = true,
+    bool pushBattery = true,
+  }) async {
+    await _channel.invokeMethod<void>('saveBarkConfiguration', {
+      'enabled': enabled,
+      'serverUrl': serverUrl,
+      'deviceKey': deviceKey,
+      'fullUrl': fullUrl,
+      'group': group,
+      'pushSms': pushSms,
+      'pushCalls': pushCalls,
+      'pushSwitch': pushSwitch,
+      'pushBattery': pushBattery,
+    });
+  }
+
+  Future<void> testBark() async {
+    await _channel.invokeMethod<bool>('testBark');
+  }
+
+  Future<void> clearBarkConfiguration() =>
+      _channel.invokeMethod<void>('clearBarkConfiguration');
+
+  Future<bool> sendBarkNotification({
+    required String category,
+    required String title,
+    required String body,
+    String? subtitle,
+    String? group,
+    String level = 'active',
+    String? copy,
+    bool autoCopy = false,
+    bool call = false,
+  }) async {
+    final sent = await _channel.invokeMethod<bool>('sendBarkNotification', {
+      'category': category,
+      'title': title,
+      'body': body,
+      'subtitle': subtitle,
+      'group': group,
+      'level': level,
+      'copy': copy,
+      'autoCopy': autoCopy,
+      'call': call,
+    });
+    return sent == true;
   }
 
   Future<void> clearToken() => _channel.invokeMethod<void>('clearToken');
@@ -398,5 +588,35 @@ class SmsRelayService {
     } on FormatException {
       return false;
     }
+  }
+
+  static bool isValidBarkServerUrl(String value) {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) return true;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.hasQuery) return false;
+    if (!isSecureEndpoint(trimmed)) return false;
+    // Official api.day.app has no subpath; reject accidental key-in-URL pastes.
+    if (uri.host.toLowerCase() == 'api.day.app') {
+      final path = uri.path.replaceAll(RegExp(r'/+$'), '');
+      if (path.isNotEmpty && path.toLowerCase() != '/push') return false;
+    }
+    return true;
+  }
+
+  static bool isValidBarkFullUrl(String value) {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) return false;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.hasQuery) return false;
+    if (!isSecureEndpoint(trimmed)) return false;
+    final segments = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+    if (segments.isEmpty) return false;
+    final key = segments.last;
+    if (key.toLowerCase() == 'push') return false;
+    if (uri.host.toLowerCase() == 'api.day.app' && segments.length != 1) {
+      return false;
+    }
+    return key.length <= 256 && !RegExp(r'[\s/?#]').hasMatch(key);
   }
 }

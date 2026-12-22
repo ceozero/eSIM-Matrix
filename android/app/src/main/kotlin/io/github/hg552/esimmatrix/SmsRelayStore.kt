@@ -20,6 +20,7 @@ internal object SmsRelayMode {
     const val WEBHOOK = "webhook"
     const val TELEGRAM = "telegram"
     const val CF_WORKER = "cf_worker"
+    const val BARK = "bark"
 }
 
 internal data class SmsRelaySettings(
@@ -35,7 +36,21 @@ internal data class SmsRelaySettings(
     val cfToken: String?,
     val lastDeliveryAtMillis: Long?,
     val lastDeliveryError: String?,
-)
+    val barkEnabled: Boolean = false,
+    val barkServerUrl: String? = null,
+    val barkDeviceKey: String? = null,
+    val barkGroup: String? = null,
+    val barkPushSms: Boolean = true,
+    val barkPushCalls: Boolean = true,
+    val barkPushSwitch: Boolean = true,
+    val barkPushBattery: Boolean = true,
+    val barkLastDeliveryAtMillis: Long? = null,
+    val barkLastDeliveryError: String? = null,
+    val barkConfigGeneration: Long = 0L,
+) {
+    val hasBarkCredentials: Boolean
+        get() = !barkServerUrl.isNullOrBlank() && !barkDeviceKey.isNullOrBlank()
+}
 
 internal object SmsRelayEndpointValidator {
     fun isPrivateOrTailnetHost(rawHost: String): Boolean {
@@ -110,9 +125,22 @@ internal object SmsRelayStore {
     private const val KEY_LAST_ERROR = "last_delivery_error"
     private const val MAX_TOKEN_BYTES = 4096
     private const val GATEWAY_KEY_ALIAS = "io.github.hg552.esimmatrix.gateway"
+    private const val BARK_KEY_ALIAS = "io.github.hg552.esimmatrix.bark"
     private const val KEY_GATEWAY_ENABLED = "gateway_enabled"
     private const val KEY_GATEWAY_TOKEN_IV = "gateway_token_iv"
     private const val KEY_GATEWAY_TOKEN_CIPHERTEXT = "gateway_token_ciphertext"
+    private const val KEY_BARK_ENABLED = "bark_enabled"
+    private const val KEY_BARK_SERVER_URL = "bark_server_url"
+    private const val KEY_BARK_KEY_IV = "bark_key_iv"
+    private const val KEY_BARK_KEY_CIPHERTEXT = "bark_key_ciphertext"
+    private const val KEY_BARK_GROUP = "bark_group"
+    private const val KEY_BARK_PUSH_SMS = "bark_push_sms"
+    private const val KEY_BARK_PUSH_CALLS = "bark_push_calls"
+    private const val KEY_BARK_PUSH_SWITCH = "bark_push_switch"
+    private const val KEY_BARK_PUSH_BATTERY = "bark_push_battery"
+    private const val KEY_BARK_LAST_DELIVERY = "bark_last_delivery_at"
+    private const val KEY_BARK_LAST_ERROR = "bark_last_delivery_error"
+    private const val KEY_BARK_GENERATION = "bark_config_generation"
     private val apiTokenPattern = Regex("^[A-Za-z0-9_-]{43}$")
     private const val KEY_SMS_HISTORY = "sms_history_v1"
     private const val MAX_HISTORY_ITEMS = 100
@@ -156,6 +184,30 @@ internal object SmsRelayStore {
         } catch (_: Exception) {
             null
         }
+        val barkServerUrl = preferences.getString(KEY_BARK_SERVER_URL, null)
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
+            ?.let { raw -> runCatching { BarkPushClient.normalizeServerUrl(raw) }.getOrNull() }
+        val barkDeviceKey = try {
+            decryptToken(
+                preferences.getString(KEY_BARK_KEY_IV, null),
+                preferences.getString(KEY_BARK_KEY_CIPHERTEXT, null),
+                BARK_KEY_ALIAS,
+            )
+        } catch (_: Exception) {
+            null
+        }
+        val barkGroup = preferences.getString(KEY_BARK_GROUP, null)
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
+        val hasBark = !barkServerUrl.isNullOrBlank() && !barkDeviceKey.isNullOrBlank()
+        val barkEnabled = preferences.getBoolean(KEY_BARK_ENABLED, false) && hasBark
+        val barkLastDelivery = if (preferences.contains(KEY_BARK_LAST_DELIVERY)) {
+            preferences.getLong(KEY_BARK_LAST_DELIVERY, 0L)
+        } else {
+            null
+        }
+        val barkGeneration = preferences.getLong(KEY_BARK_GENERATION, 0L)
 
         val activeToken = when (mode) {
             SmsRelayMode.TELEGRAM -> telegramToken
@@ -189,6 +241,17 @@ internal object SmsRelayStore {
             cfToken = cfToken,
             lastDeliveryAtMillis = lastDelivery,
             lastDeliveryError = preferences.getString(KEY_LAST_ERROR, null),
+            barkEnabled = barkEnabled,
+            barkServerUrl = barkServerUrl,
+            barkDeviceKey = barkDeviceKey,
+            barkGroup = barkGroup,
+            barkPushSms = preferences.getBoolean(KEY_BARK_PUSH_SMS, true),
+            barkPushCalls = preferences.getBoolean(KEY_BARK_PUSH_CALLS, true),
+            barkPushSwitch = preferences.getBoolean(KEY_BARK_PUSH_SWITCH, true),
+            barkPushBattery = preferences.getBoolean(KEY_BARK_PUSH_BATTERY, true),
+            barkLastDeliveryAtMillis = barkLastDelivery,
+            barkLastDeliveryError = preferences.getString(KEY_BARK_LAST_ERROR, null),
+            barkConfigGeneration = barkGeneration,
         )
     }
 
@@ -260,6 +323,102 @@ internal object SmsRelayStore {
             }
         }
         check(editor.commit()) { "storage_error" }
+    }
+
+    @Synchronized
+    fun saveBark(
+        context: Context,
+        enabled: Boolean,
+        rawServerUrl: String?,
+        rawDeviceKey: String?,
+        rawFullUrl: String? = null,
+        rawGroup: String?,
+        pushSms: Boolean = true,
+        pushCalls: Boolean = true,
+        pushSwitch: Boolean = true,
+        pushBattery: Boolean = true,
+    ) {
+        check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) { "secure_storage_unavailable" }
+        val existing = load(context)
+        val parsed = BarkPushClient.resolveEndpointAndKey(
+            rawServerUrl = rawServerUrl,
+            rawDeviceKey = rawDeviceKey,
+            rawFullUrl = rawFullUrl,
+            existingServerUrl = existing.barkServerUrl,
+            existingKey = existing.barkDeviceKey,
+        )
+        require(parsed.deviceKey.toByteArray(Charsets.UTF_8).size <= MAX_TOKEN_BYTES) { "token_too_large" }
+        val group = BarkPushClient.normalizeGroup(rawGroup)
+        val nextGeneration = existing.barkConfigGeneration + 1L
+        val editor = preferences(context).edit()
+            .putBoolean(KEY_BARK_ENABLED, enabled)
+            .putString(KEY_BARK_SERVER_URL, parsed.serverUrl)
+            .putString(KEY_BARK_GROUP, group)
+            .putBoolean(KEY_BARK_PUSH_SMS, pushSms)
+            .putBoolean(KEY_BARK_PUSH_CALLS, pushCalls)
+            .putBoolean(KEY_BARK_PUSH_SWITCH, pushSwitch)
+            .putBoolean(KEY_BARK_PUSH_BATTERY, pushBattery)
+            .putLong(KEY_BARK_GENERATION, nextGeneration)
+            .remove(KEY_BARK_LAST_ERROR)
+        val shouldPersistKey = !rawDeviceKey.isNullOrBlank() ||
+            !rawFullUrl.isNullOrBlank() ||
+            existing.barkDeviceKey != parsed.deviceKey
+        if (shouldPersistKey) {
+            encryptToken(
+                editor,
+                parsed.deviceKey,
+                KEY_BARK_KEY_IV,
+                KEY_BARK_KEY_CIPHERTEXT,
+                BARK_KEY_ALIAS,
+            )
+        }
+        check(editor.commit()) { "storage_error" }
+    }
+
+    @Synchronized
+    fun clearBark(context: Context) {
+        val prefs = preferences(context)
+        val nextGeneration = prefs.getLong(KEY_BARK_GENERATION, 0L) + 1L
+        val committed = prefs.edit()
+            .putBoolean(KEY_BARK_ENABLED, false)
+            .putLong(KEY_BARK_GENERATION, nextGeneration)
+            .remove(KEY_BARK_SERVER_URL)
+            .remove(KEY_BARK_KEY_IV)
+            .remove(KEY_BARK_KEY_CIPHERTEXT)
+            .remove(KEY_BARK_GROUP)
+            .remove(KEY_BARK_PUSH_SMS)
+            .remove(KEY_BARK_PUSH_CALLS)
+            .remove(KEY_BARK_PUSH_SWITCH)
+            .remove(KEY_BARK_PUSH_BATTERY)
+            .remove(KEY_BARK_LAST_DELIVERY)
+            .remove(KEY_BARK_LAST_ERROR)
+            .commit()
+        check(committed) { "storage_error" }
+        runCatching {
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                .deleteEntry(BARK_KEY_ALIAS)
+        }
+    }
+
+    @Synchronized
+    fun recordBarkDelivery(
+        context: Context,
+        delivered: Boolean,
+        errorCode: String? = null,
+        expectedGeneration: Long? = null,
+    ) {
+        val prefs = preferences(context)
+        if (expectedGeneration != null && prefs.getLong(KEY_BARK_GENERATION, 0L) != expectedGeneration) {
+            return
+        }
+        val editor = prefs.edit()
+        if (delivered) {
+            editor.putLong(KEY_BARK_LAST_DELIVERY, System.currentTimeMillis())
+                .remove(KEY_BARK_LAST_ERROR)
+        } else {
+            editor.putString(KEY_BARK_LAST_ERROR, errorCode ?: "network_error")
+        }
+        editor.commit()
     }
 
     @Synchronized
@@ -394,6 +553,9 @@ internal object SmsRelayStore {
         receivedAtMillis: Long = System.currentTimeMillis(),
         mode: String = SmsRelayMode.TELEGRAM,
         dedupWindowMillis: Long = 0L,
+        eventType: String = "sms",
+        primaryMode: String? = if (mode == SmsRelayMode.BARK) null else mode,
+        barkTarget: Boolean = (mode == SmsRelayMode.BARK),
     ): String? {
         if (sender.isBlank() || body.isBlank()) return null
         val prefs = preferences(context)
@@ -405,27 +567,42 @@ internal object SmsRelayStore {
             val checkCount = minOf(existingArr.length(), 25)
             for (i in 0 until checkCount) {
                 val obj = existingArr.optJSONObject(i) ?: continue
+                val prevEvent = obj.optString("eventType", "sms")
                 val prevSender = obj.optString("sender", "")
                 val prevBody = obj.optString("body", "")
                 val prevTime = obj.optLong("receivedAtMillis", 0L)
-                if (prevSender == sender && prevBody == body &&
+                if (prevEvent == eventType &&
+                    prevSender == sender &&
+                    prevBody == body &&
                     kotlin.math.abs(receivedAtMillis - prevTime) <= dedupWindowMillis
                 ) {
                     return null
                 }
             }
         }
+        val now = System.currentTimeMillis()
         val id = UUID.randomUUID().toString()
         val nextArr = JSONArray()
         val item = JSONObject()
             .put("id", id)
+            .put("eventType", eventType)
             .put("sender", sender)
             .put("body", body)
             .put("slotIndex", slotIndex ?: JSONObject.NULL)
             .put("carrierName", carrierName ?: JSONObject.NULL)
             .put("receivedAtMillis", receivedAtMillis)
             .put("mode", mode)
-            .put("delivered", false)
+            .put("primaryMode", primaryMode ?: JSONObject.NULL)
+            .put("primaryDelivered", primaryMode == null)
+            .put("primaryError", if (primaryMode != null) "sending" else JSONObject.NULL)
+            .put("primaryRetryable", true)
+            .put("primaryClaimedAtMillis", if (primaryMode != null) now else 0L)
+            .put("barkTarget", barkTarget)
+            .put("barkDelivered", !barkTarget)
+            .put("barkError", if (barkTarget) "sending" else JSONObject.NULL)
+            .put("barkRetryable", true)
+            .put("barkClaimedAtMillis", if (barkTarget) now else 0L)
+            .put("delivered", primaryMode == null && !barkTarget)
             .put("errorCode", "sending")
         nextArr.put(item)
         val limit = minOf(existingArr.length(), MAX_HISTORY_ITEMS - 1)
@@ -451,22 +628,169 @@ internal object SmsRelayStore {
             val slotIndex = if (obj.isNull("slotIndex")) null else obj.optInt("slotIndex", -1).takeIf { it >= 0 }
             val carrierName = if (obj.isNull("carrierName")) null else obj.optString("carrierName", "").takeIf { it.isNotBlank() }
             val errorCode = if (obj.isNull("errorCode")) null else obj.optString("errorCode", "").takeIf { it.isNotBlank() }
+            val mode = obj.optString("mode", SmsRelayMode.TELEGRAM)
+            val legacyDelivered = obj.optBoolean("delivered", true)
+            val hasPerChannel = obj.has("primaryDelivered") || obj.has("barkTarget")
+            val primaryMode = if (hasPerChannel) {
+                if (obj.isNull("primaryMode")) null else obj.optString("primaryMode", "").takeIf { it.isNotBlank() }
+            } else {
+                if (mode == SmsRelayMode.BARK) null else mode
+            }
+            val barkTarget = if (hasPerChannel) {
+                obj.optBoolean("barkTarget", false)
+            } else {
+                mode == SmsRelayMode.BARK
+            }
+            val primaryDelivered = if (hasPerChannel) {
+                obj.optBoolean("primaryDelivered", primaryMode == null)
+            } else {
+                primaryMode == null || legacyDelivered
+            }
+            val barkDelivered = if (hasPerChannel) {
+                obj.optBoolean("barkDelivered", !barkTarget)
+            } else {
+                !barkTarget || legacyDelivered
+            }
+            val eventType = obj.optString("eventType", if (sender.startsWith("📞 来电:")) "call" else "sms")
             list.add(
                 mapOf(
                     "id" to id,
+                    "eventType" to eventType,
                     "sender" to sender,
                     "body" to body,
                     "otp" to TelegramBotClient.extractOtp(body),
                     "slotIndex" to slotIndex,
                     "carrierName" to carrierName,
                     "receivedAtMillis" to obj.optLong("receivedAtMillis", 0L),
-                    "mode" to obj.optString("mode", SmsRelayMode.TELEGRAM),
-                    "delivered" to obj.optBoolean("delivered", true),
+                    "mode" to mode,
+                    "primaryMode" to primaryMode,
+                    "primaryDelivered" to primaryDelivered,
+                    "primaryRetryable" to obj.optBoolean("primaryRetryable", true),
+                    "barkTarget" to barkTarget,
+                    "barkDelivered" to barkDelivered,
+                    "barkRetryable" to obj.optBoolean("barkRetryable", true),
+                    "delivered" to (primaryDelivered && barkDelivered),
                     "errorCode" to errorCode,
                 ),
             )
         }
         return list
+    }
+
+    @Synchronized
+    fun tryClaimForRetry(
+        context: Context,
+        targetId: String,
+        channel: String,
+        nowMillis: Long = System.currentTimeMillis(),
+        staleClaimMillis: Long = 60_000L,
+        includeNonRetryable: Boolean = false,
+    ): Boolean {
+        val prefs = preferences(context)
+        val raw = prefs.getString(KEY_SMS_HISTORY, null) ?: return false
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return false
+        val deliveredKey = if (channel == "bark") "barkDelivered" else "primaryDelivered"
+        val retryableKey = if (channel == "bark") "barkRetryable" else "primaryRetryable"
+        val claimKey = if (channel == "bark") "barkClaimedAtMillis" else "primaryClaimedAtMillis"
+        val errKey = if (channel == "bark") "barkError" else "primaryError"
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            if (obj.optString("id", "") != targetId) continue
+            val alreadyDelivered = if (obj.has(deliveredKey)) {
+                obj.optBoolean(deliveredKey, true)
+            } else {
+                obj.optBoolean("delivered", true)
+            }
+            if (alreadyDelivered && !includeNonRetryable) return false
+            val retryable = obj.optBoolean(retryableKey, true)
+            if (!retryable && !includeNonRetryable) return false
+            val claimedAt = obj.optLong(claimKey, 0L)
+            if (claimedAt > 0L && nowMillis - claimedAt < staleClaimMillis) return false
+            obj.put(claimKey, nowMillis)
+            obj.put(errKey, "sending")
+            prefs.edit().putString(KEY_SMS_HISTORY, arr.toString()).commit()
+            return true
+        }
+        return false
+    }
+
+    @Synchronized
+    fun markChannelDelivery(
+        context: Context,
+        targetId: String,
+        channel: String,
+        delivered: Boolean,
+        errorCode: String? = null,
+        retryable: Boolean = true,
+        expectedBarkGeneration: Long? = null,
+    ) {
+        val prefs = preferences(context)
+        val raw = prefs.getString(KEY_SMS_HISTORY, null) ?: return
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return
+        var updated = false
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            if (obj.optString("id", "") != targetId) continue
+            val mode = obj.optString("mode", SmsRelayMode.TELEGRAM)
+            if (!obj.has("primaryDelivered")) {
+                val pm = if (mode == SmsRelayMode.BARK) null else mode
+                val bt = mode == SmsRelayMode.BARK
+                val legDel = obj.optBoolean("delivered", false)
+                obj.put("primaryMode", pm ?: JSONObject.NULL)
+                obj.put("primaryDelivered", pm == null || legDel)
+                obj.put("barkTarget", bt)
+                obj.put("barkDelivered", !bt || legDel)
+            }
+            if (channel == "bark") {
+                obj.put("barkDelivered", delivered)
+                obj.put("barkError", if (delivered) JSONObject.NULL else (errorCode ?: "network_error"))
+                obj.put("barkRetryable", delivered || retryable)
+                obj.put("barkClaimedAtMillis", 0L)
+            } else {
+                obj.put("primaryDelivered", delivered)
+                obj.put("primaryError", if (delivered) JSONObject.NULL else (errorCode ?: "network_error"))
+                obj.put("primaryRetryable", delivered || retryable)
+                obj.put("primaryClaimedAtMillis", 0L)
+            }
+            val pDel = obj.optBoolean("primaryDelivered", true)
+            val bDel = obj.optBoolean("barkDelivered", true)
+            val allDelivered = pDel && bDel
+            val combinedErr = when {
+                allDelivered -> null
+                !pDel && !bDel -> {
+                    val pe = obj.optString("primaryError", "").takeIf { it.isNotBlank() } ?: "primary_error"
+                    val be = obj.optString("barkError", "").takeIf { it.isNotBlank() } ?: "bark_error"
+                    "$pe; bark:$be"
+                }
+                !pDel -> obj.optString("primaryError", "").takeIf { it.isNotBlank() } ?: "network_error"
+                else -> "bark:" + (obj.optString("barkError", "").takeIf { it.isNotBlank() } ?: "network_error")
+            }
+            obj.put("delivered", allDelivered)
+            obj.put("errorCode", combinedErr ?: JSONObject.NULL)
+            updated = true
+            break
+        }
+        if (updated) {
+            val editor = prefs.edit().putString(KEY_SMS_HISTORY, arr.toString())
+            if (channel == "bark") {
+                if (expectedBarkGeneration == null ||
+                    prefs.getLong(KEY_BARK_GENERATION, 0L) == expectedBarkGeneration
+                ) {
+                    if (delivered) {
+                        editor.putLong(KEY_BARK_LAST_DELIVERY, System.currentTimeMillis())
+                            .remove(KEY_BARK_LAST_ERROR)
+                    } else {
+                        editor.putString(KEY_BARK_LAST_ERROR, errorCode ?: "network_error")
+                    }
+                }
+            } else if (delivered) {
+                editor.putLong(KEY_LAST_DELIVERY, System.currentTimeMillis())
+                    .remove(KEY_LAST_ERROR)
+            } else if (errorCode != null) {
+                editor.putString(KEY_LAST_ERROR, errorCode)
+            }
+            editor.commit()
+        }
     }
 
     @Synchronized
