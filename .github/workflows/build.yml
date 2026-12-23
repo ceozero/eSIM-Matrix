@@ -28,24 +28,76 @@ env:
 
 jobs:
   meta:
-    name: Read version
+    name: Read version & prepare release
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
       version_clean: ${{ steps.version.outputs.version_clean }}
+      should_publish: ${{ steps.version.outputs.should_publish }}
     steps:
       - uses: actions/checkout@v4
       - id: version
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           TOOLS_ONLY: ${{ inputs.android_tools_only }}
         run: |
+          set -euo pipefail
           version="$(awk '/^version:/ { print $2; exit }' pubspec.yaml)"
           version_clean="${version//+/-}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "version_clean=$version_clean" >> "$GITHUB_OUTPUT"
-          if [ "$TOOLS_ONLY" = true ]; then
-            gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null
+
+          should_publish=false
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] && \
+             { [ "${GITHUB_REF}" = "refs/heads/release" ] || [ "$TOOLS_ONLY" = "true" ]; }; then
+            should_publish=true
+          fi
+          echo "should_publish=$should_publish" >> "$GITHUB_OUTPUT"
+
+          if [ "$should_publish" != "true" ]; then
+            exit 0
+          fi
+
+          tag_name="v$version"
+          if [ "$TOOLS_ONLY" = "true" ]; then
+            gh release view "$tag_name" --repo "$GITHUB_REPOSITORY" >/dev/null
+            exit 0
+          fi
+
+          release_notes="$(awk -v ver="[$version]" 'index($0, "## " ver) == 1 {p=1; next} p && /^## \[/ {p=0} p' CHANGELOG.md | sed '/^$/d' | head -n 20)"
+          if [ -z "$release_notes" ]; then
+            release_notes="Public builds for NekokoLPA2 v$version"
+          fi
+
+          artifact_table="$(cat <<EOF
+          | Artifact | Platform | Description |
+          | --- | --- | --- |
+          | \`${ANDROID_ARTIFACT_PREFIX}-${version_clean}-android.apk\` | Android | Community APK |
+          | \`${ANDROID_ARTIFACT_PREFIX}-${version_clean}-rooted-arm64-v8a.apk\` | Rooted Android | Full privileged app APK |
+          | \`${ANDROID_ARTIFACT_PREFIX}-${version_clean}-magisk.zip\` | Rooted Android | Full app systemless module |
+          | \`otbridge-*.apk\` | Rooted Android | Small OMAPI/TMAPI helper |
+          | \`otbridge-magisk-kernelsu-*.zip\` | Rooted Android | Helper systemless module |
+          | \`${DESKTOP_PACKAGE_ID}.web-${version_clean}.zip\` | Web | Static web build |
+          | \`${DESKTOP_PACKAGE_ID}.windows-${version_clean}-setup.exe\` | Windows | Inno Setup installer |
+          | \`${DESKTOP_PACKAGE_ID}.windows-${version_clean}-x64.zip\` | Windows | Portable archive |
+          | \`${DESKTOP_PACKAGE_ID}.linux-${version_clean}-x64.tar.gz\` | Linux | Portable tarball |
+          | \`${DESKTOP_PACKAGE_ID}.linux-${version_clean}-x64.AppImage\` | Linux | AppImage |
+          EOF
+          )"
+
+          full_notes="$release_notes
+
+          ## Artifacts
+
+          $artifact_table"
+
+          if gh release view "$tag_name" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$tag_name" --repo "$GITHUB_REPOSITORY" \
+              --title "NekokoLPA2 $tag_name" --notes "$full_notes"
+          else
+            gh release create "$tag_name" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "NekokoLPA2 $tag_name" --notes "$full_notes"
           fi
 
   android:
@@ -80,7 +132,7 @@ jobs:
           mkdir -p build/app/outputs/flutter-apk
           cp build/reproduced/community.apk "build/app/outputs/flutter-apk/app-${BUILD_FLAVOR}-release.apk"
 
-      - name: Package Android artifacts
+      - name: Package Android assets
         env:
           VERSION_CLEAN: ${{ needs.meta.outputs.version_clean }}
           VERSION: ${{ needs.meta.outputs.version }}
@@ -96,11 +148,21 @@ jobs:
             cp build/app/outputs/flutter-apk/app-community-release.apk \
               "dist/${ANDROID_ARTIFACT_PREFIX}-${VERSION_CLEAN}-android.apk"
           fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: android-${{ matrix.flavor }}
-          path: dist/*
-          if-no-files-found: error
+
+      - name: Upload Android assets to GitHub Release
+        if: needs.meta.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if gh release upload "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --clobber; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
 
   otbridge:
     name: Build OTBridge helper and module
@@ -126,11 +188,20 @@ jobs:
           mkdir -p ../dist
           cp app/build/outputs/apk/release/app-release.apk "../dist/otbridge-${version}.apk"
           cp "build/otbridge-magisk-kernelsu-v${version}.zip" ../dist/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: otbridge
-          path: dist/*
-          if-no-files-found: error
+      - name: Upload OTBridge assets to GitHub Release
+        if: needs.meta.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if gh release upload "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --clobber; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
 
   web:
     name: Build web
@@ -152,10 +223,20 @@ jobs:
         run: |
           mkdir -p dist
           ( cd build/web && zip -r "../../dist/${DESKTOP_PACKAGE_ID}.web-${VERSION_CLEAN}.zip" . )
-      - uses: actions/upload-artifact@v4
-        with:
-          name: web
-          path: dist/*
+      - name: Upload web asset to GitHub Release
+        if: needs.meta.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if gh release upload "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --clobber; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
 
   linux:
     name: Build Linux (x64)
@@ -217,10 +298,20 @@ jobs:
           EOF
           chmod +x "$APPDIR/AppRun"
           ARCH=x86_64 appimagetool "$APPDIR" "dist/${TARNAME}.AppImage" || true
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux
-          path: dist/*
+      - name: Upload Linux assets to GitHub Release
+        if: needs.meta.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if gh release upload "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --clobber; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
 
   windows:
     name: Build Windows (x64)
@@ -264,81 +355,17 @@ jobs:
             exit 1
           }
           Copy-Item $expected "dist\${env:DESKTOP_PACKAGE_ID}.windows-${{ needs.meta.outputs.version_clean }}-setup.exe"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows
-          path: dist/*
-
-  release:
-    name: Create GitHub Release
-    if: >-
-      always() && !cancelled() &&
-      github.event_name != 'pull_request' &&
-      (github.ref == 'refs/heads/release' || inputs.android_tools_only) &&
-      needs.meta.result == 'success' && needs.android.result == 'success' &&
-      needs.otbridge.result == 'success' &&
-      (inputs.android_tools_only ||
-       (needs.web.result == 'success' && needs.linux.result == 'success' && needs.windows.result == 'success'))
-    needs: [meta, android, otbridge, web, linux, windows]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Create / update release
+      - name: Upload Windows assets to GitHub Release
+        if: needs.meta.outputs.should_publish == 'true'
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.meta.outputs.version }}
-          VERSION_CLEAN: ${{ needs.meta.outputs.version_clean }}
-          TOOLS_ONLY: ${{ inputs.android_tools_only }}
         run: |
-          set -euo pipefail
-          tag_name="v$VERSION"
-          if [ "$TOOLS_ONLY" = true ]; then
-            gh release view "$tag_name" --repo "$GITHUB_REPOSITORY" >/dev/null
-            gh release upload "$tag_name" dist/* --repo "$GITHUB_REPOSITORY" --clobber
-            exit 0
-          fi
-          release_notes="$(awk -v ver="[$VERSION]" 'index($0, "## " ver) == 1 {p=1; next} p && /^## \[/ {p=0} p' CHANGELOG.md | sed '/^$/d' | head -n 20)"
-          if [ -z "$release_notes" ]; then
-            release_notes="Public builds for NekokoLPA2 v$VERSION"
-          fi
-
-          artifact_table="$(cat <<EOF
-          | Artifact | Platform | Description |
-          | --- | --- | --- |
-          | \`${ANDROID_ARTIFACT_PREFIX}-${VERSION_CLEAN}-android.apk\` | Android | Community APK |
-          | \`${ANDROID_ARTIFACT_PREFIX}-${VERSION_CLEAN}-rooted-arm64-v8a.apk\` | Rooted Android | Full privileged app APK |
-          | \`${ANDROID_ARTIFACT_PREFIX}-${VERSION_CLEAN}-magisk.zip\` | Rooted Android | Full app systemless module |
-          | \`otbridge-*.apk\` | Rooted Android | Small OMAPI/TMAPI helper |
-          | \`otbridge-magisk-kernelsu-*.zip\` | Rooted Android | Helper systemless module |
-          | \`${DESKTOP_PACKAGE_ID}.web-${VERSION_CLEAN}.zip\` | Web | Static web build |
-          | \`${DESKTOP_PACKAGE_ID}.windows-${VERSION_CLEAN}-setup.exe\` | Windows | Inno Setup installer |
-          | \`${DESKTOP_PACKAGE_ID}.windows-${VERSION_CLEAN}-x64.zip\` | Windows | Portable archive |
-          | \`${DESKTOP_PACKAGE_ID}.linux-${VERSION_CLEAN}-x64.tar.gz\` | Linux | Portable tarball |
-          | \`${DESKTOP_PACKAGE_ID}.linux-${VERSION_CLEAN}-x64.AppImage\` | Linux | AppImage |
-          EOF
-          )"
-
-          full_notes="$release_notes
-
-          ## Artifacts
-
-          $artifact_table"
-
-          if gh release view "$tag_name" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$tag_name" --repo "$GITHUB_REPOSITORY" \
-              --title "NekokoLPA2 $tag_name" --notes "$full_notes"
-          else
-            gh release create "$tag_name" --repo "$GITHUB_REPOSITORY" \
-              --title "NekokoLPA2 $tag_name" --notes "$full_notes"
-          fi
-
-          shopt -s nullglob
-          uploads=(dist/*)
-          if [ ${#uploads[@]} -gt 0 ]; then
-            gh release upload "$tag_name" "${uploads[@]}" \
-              --repo "$GITHUB_REPOSITORY" --clobber
-          fi
+          $files = Get-ChildItem dist\* | ForEach-Object { $_.FullName }
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            gh release upload "v$env:VERSION" @files --repo "$env:GITHUB_REPOSITORY" --clobber
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Start-Sleep -Seconds 5
+          }
+          exit 1

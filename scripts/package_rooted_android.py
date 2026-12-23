@@ -9,6 +9,22 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 APP_PATH = "system/priv-app/io.github.hg552.esimmatrix.privileged/NekokoLPA.apk"
 PERMISSION_PATH = "system/etc/permissions/privapp-permissions-io.github.hg552.esimmatrix.xml"
+DEFAULT_PERMISSION_PATH = (
+    "system/etc/default-permissions/default-permissions-io.github.hg552.esimmatrix.xml"
+)
+LF_TEXT_FILES = {
+    "module.prop",
+    "customize.sh",
+    "service.sh",
+    PERMISSION_PATH,
+    DEFAULT_PERMISSION_PATH,
+    "META-INF/com/google/android/update-binary",
+    "META-INF/com/google/android/updater-script",
+}
+
+
+def _read_lf(path: Path) -> bytes:
+    return path.read_bytes().replace(b"\r\n", b"\n")
 
 
 def package(apk, output, version, template=ROOT / "magisk_template"):
@@ -20,24 +36,29 @@ def package(apk, output, version, template=ROOT / "magisk_template"):
     with zipfile.ZipFile(apk) as source:
         if "AndroidManifest.xml" not in source.namelist():
             raise ValueError("APK has no AndroidManifest.xml")
-    prop = (template / "module.prop").read_text()
+    prop = (template / "module.prop").read_text(encoding="utf-8")
     prop = re.sub(r"^version=.*$", f"version=v{match[1]}", prop, flags=re.M)
     prop = re.sub(r"^versionCode=.*$", f"versionCode={match[2]}", prop, flags=re.M)
     files = {
-        "module.prop": prop.encode(),
-        "customize.sh": (template / "customize.sh").read_bytes(),
-        PERMISSION_PATH: (template / "privapp-permissions-io.github.hg552.esimmatrix.xml").read_bytes(),
+        "module.prop": prop.replace("\r\n", "\n").encode("utf-8"),
+        "customize.sh": _read_lf(template / "customize.sh"),
+        "service.sh": _read_lf(template / "service.sh"),
+        PERMISSION_PATH: _read_lf(template / "privapp-permissions-io.github.hg552.esimmatrix.xml"),
+        DEFAULT_PERMISSION_PATH: _read_lf(
+            template / "default-permissions-io.github.hg552.esimmatrix.xml"
+        ),
         APP_PATH: Path(apk).read_bytes(),
     }
     for source in (template / "META-INF").rglob("*"):
         if source.is_file():
-            files[source.relative_to(template).as_posix()] = source.read_bytes()
+            rel = source.relative_to(template).as_posix()
+            files[rel] = _read_lf(source) if rel in LF_TEXT_FILES else source.read_bytes()
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for path, data in sorted(files.items()):
             entry = zipfile.ZipInfo(path)
-            executable = path == "customize.sh" or path.endswith("/update-binary")
+            executable = path in ("customize.sh", "service.sh") or path.endswith("/update-binary")
             entry.external_attr = (0o100755 if executable else 0o100644) << 16
             entry.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(entry, data)

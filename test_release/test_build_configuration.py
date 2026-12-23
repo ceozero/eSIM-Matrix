@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -83,6 +84,37 @@ class BuildConfigurationTest(unittest.TestCase):
         self.assertEqual([cmd[2] for cmd in commands], ['apk', 'appbundle'])
         self.assertTrue(all('--flavor' in cmd and 'store' in cmd and '--dart-define=APP_VARIANT=std' in cmd for cmd in commands))
         self.assertTrue(any('ee.nekoko.nlpa-' in destination and destination.endswith('.aab') for _, destination in copied))
+
+    def test_package_rooted_android_includes_auto_permission_service_and_lf(self):
+        module = load('package_rooted_android')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            apk = root / 'dummy.apk'
+            with zipfile.ZipFile(apk, 'w') as zf:
+                zf.writestr('AndroidManifest.xml', b'<manifest/>')
+            out = root / 'rooted-magisk.zip'
+            module.package(apk, out, '1.4.7+151')
+            with zipfile.ZipFile(out) as zf:
+                names = set(zf.namelist())
+                self.assertIn('service.sh', names)
+                self.assertIn('customize.sh', names)
+                self.assertIn(
+                    'system/etc/permissions/privapp-permissions-io.github.hg552.esimmatrix.xml',
+                    names,
+                )
+                self.assertIn(
+                    'system/etc/default-permissions/default-permissions-io.github.hg552.esimmatrix.xml',
+                    names,
+                )
+                self.assertIn(
+                    'system/priv-app/io.github.hg552.esimmatrix.privileged/NekokoLPA.apk',
+                    names,
+                )
+                for script_name in ('service.sh', 'customize.sh', 'META-INF/com/google/android/update-binary'):
+                    info = zf.getinfo(script_name)
+                    mode = (info.external_attr >> 16) & 0o777
+                    self.assertEqual(mode, 0o755, f'{script_name} must be executable')
+                    self.assertNotIn(b'\r\n', zf.read(script_name), f'{script_name} must use LF')
 
 
 if __name__ == '__main__':

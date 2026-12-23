@@ -9,3 +9,4 @@
 -keep class io.github.hg552.esimmatrix.AdbBridgeServer { *; }
 -keep class io.github.hg552.esimmatrix.IAdbBridge { *; }
 -keep class io.github.hg552.esimmatrix.IAdbBridge$* { *; }
+-keep class io.github.hg552.esimmatrix.PrivilegedPermissionHelper { *; }

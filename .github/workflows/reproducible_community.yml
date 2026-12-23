@@ -31,8 +31,3 @@ jobs:
           persist-credentials: false
       - name: Build twice with the public key and compare APK bytes
         run: python3 scripts/reproduce_community.py --variant '${{ matrix.variant }}' --verify --output dist/reproducible
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: reproducible-${{ matrix.variant }}
-          path: dist/reproducible/

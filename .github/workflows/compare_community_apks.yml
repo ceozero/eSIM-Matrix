@@ -31,7 +31,3 @@ jobs:
         run: |
           python3 scripts/compare_apks.py inputs/mismatch/first/community.apk inputs/mismatch/second/community.apk > comparison.json
           cat comparison.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: apk-comparison-${{ matrix.variant }}
-          path: comparison.json
