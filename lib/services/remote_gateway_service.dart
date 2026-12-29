@@ -128,11 +128,19 @@ class RemoteGatewayService {
     RemoteProfileControl? profiles,
     @visibleForTesting InternetAddress? bindAddress,
     @visibleForTesting List<Duration>? autoRevertRetryBackoffs,
+    @visibleForTesting Duration? statusProbeTimeout,
+    @visibleForTesting Duration? readerOpTimeout,
+    @visibleForTesting Duration? dashboardProfilesTimeout,
   }) : _smsRelay = smsRelay,
        _profiles = profiles ?? LpaRemoteProfileControl(),
        _bindAddressOverride = bindAddress,
        _autoRevertRetryBackoffs =
-           autoRevertRetryBackoffs ?? _defaultAutoRevertRetryBackoffs;
+           autoRevertRetryBackoffs ?? _defaultAutoRevertRetryBackoffs,
+       _statusProbeTimeout =
+           statusProbeTimeout ?? const Duration(seconds: 4),
+       _readerOpTimeout = readerOpTimeout ?? const Duration(seconds: 4),
+       _dashboardProfilesTimeout =
+           dashboardProfilesTimeout ?? const Duration(seconds: 8);
 
   static final RemoteGatewayService instance = RemoteGatewayService();
   static const int port = 8787;
@@ -168,6 +176,13 @@ class RemoteGatewayService {
   /// address from the Tailscale interface so the API never lands on mobile data.
   final InternetAddress? _bindAddressOverride;
   final List<Duration> _autoRevertRetryBackoffs;
+  final Duration _statusProbeTimeout;
+  final Duration _readerOpTimeout;
+  final Duration _dashboardProfilesTimeout;
+  List<Map<String, Object?>> _lastProfilesSnapshot =
+      const <Map<String, Object?>>[];
+  List<Map<String, Object?>> _lastReadersSnapshot =
+      const <Map<String, Object?>>[];
   HttpClient _telegramHttpClient = _createTelegramHttpClient();
   int _telegramPollGeneration = 0;
 
@@ -399,7 +414,7 @@ class RemoteGatewayService {
   Future<Map<String, Object?>> status() async {
     if (_running) {
       try {
-        await _profiles.refreshNetworkStatus();
+        await _profiles.refreshNetworkStatus().timeout(_statusProbeTimeout);
       } catch (_) {}
     }
     final prefs = await SharedPreferences.getInstance();
@@ -413,11 +428,15 @@ class RemoteGatewayService {
         : max(0, (session.deadlineEpochMillis - nowMillis) ~/ 1000);
     RemoteCardResourceInfo cardInfo = const RemoteCardResourceInfo();
     DeviceHealthStatus health = const DeviceHealthStatus();
+    String? readerWarning;
     try {
-      cardInfo = await _profiles.getCardResourceInfo();
+      cardInfo = await _profiles.getCardResourceInfo().timeout(_readerOpTimeout);
+    } on TimeoutException {
+      readerWarning = '读卡器响应超时，已降级返回基础状态（如持续卡顿请重启手机 App）';
+      _log.warning('status(): getCardResourceInfo timed out after $_readerOpTimeout');
     } catch (_) {}
     try {
-      health = await _smsRelay.getDeviceHealth();
+      health = await _smsRelay.getDeviceHealth().timeout(_statusProbeTimeout);
     } catch (_) {}
     final keepAliveRules = await listKeepAliveRules();
     final lastSwitchMillis = prefs.getInt(_lastSwitchKey);
@@ -447,7 +466,9 @@ class RemoteGatewayService {
           'lastDeliveryError': null,
         };
     try {
-      final smsConfig = await _smsRelay.loadConfiguration();
+      final smsConfig = await _smsRelay
+          .loadConfiguration()
+          .timeout(_statusProbeTimeout);
       barkSummary = smsConfig.barkToJson();
     } catch (_) {}
     return {
@@ -460,6 +481,7 @@ class RemoteGatewayService {
       'device': health.toJson(),
       'bark': barkSummary,
       'keepAliveCount': keepAliveRules.length,
+      if (readerWarning != null) 'readerWarning': readerWarning,
       'session': session == null
           ? null
           : {
@@ -487,9 +509,9 @@ class RemoteGatewayService {
         'lastLinkedNode': _lastLinkedProxyNode,
         'snapshotNode': _proxySnapshot?.node,
       },
-      'location': await locationStatus().catchError(
-        (Object _) => <String, Object?>{'injecting': false},
-      ),
+      'location': await locationStatus()
+          .timeout(_statusProbeTimeout)
+          .catchError((Object _) => <String, Object?>{'injecting': false}),
       'dataGuard': {
         'enabled': AppSettings().dataGuardEnabled,
         'restoreOnRevert': AppSettings().dataGuardRestoreOnRevert,
@@ -595,8 +617,20 @@ class RemoteGatewayService {
   });
 
   Future<List<Map<String, Object?>>> listReaders() async {
-    final readers = await _profiles.listReaders();
-    return readers.map((r) => r.toJson()).toList(growable: false);
+    try {
+      final readers = await _profiles.listReaders().timeout(_readerOpTimeout);
+      final mapped = readers.map((r) => r.toJson()).toList(growable: false);
+      if (mapped.isNotEmpty) {
+        _lastReadersSnapshot = mapped;
+      }
+      return mapped;
+    } on TimeoutException {
+      _log.warning('listReaders() timed out after $_readerOpTimeout');
+      if (_lastReadersSnapshot.isNotEmpty) {
+        return _lastReadersSnapshot;
+      }
+      throw const RemoteGatewayException('reader_timeout');
+    }
   }
 
   Future<Map<String, Object?>> selectReader(String selector) =>
@@ -3452,7 +3486,7 @@ class RemoteGatewayService {
     final rules = await _loadKeepAliveRules();
     RemoteCardResourceInfo cardInfo = const RemoteCardResourceInfo();
     try {
-      cardInfo = await _profiles.getCardResourceInfo();
+      cardInfo = await _profiles.getCardResourceInfo().timeout(_readerOpTimeout);
     } catch (_) {}
     if (profiles.isEmpty) {
       return _TelegramReply(
@@ -4843,34 +4877,85 @@ class RemoteGatewayService {
   };
 
   /// One round trip for the web console: everything a dashboard repaint needs,
-  /// ordered so a slow subsystem (Clash, SMS store) cannot fail the whole call.
+  /// ordered so a slow subsystem (OMAPI reader, Clash, SMS store) cannot hang
+  /// or fail the whole call.
   Future<Map<String, Object?>> _dashboardPayload() async {
     final statusMap = await status();
-    final profiles = await listProfiles().catchError(
-      (Object _) => const <Map<String, Object?>>[],
-    );
-    final readers = await listReaders().catchError(
-      (Object _) => const <Map<String, Object?>>[],
-    );
+    final existingWarning = statusMap['readerWarning'];
+    String? readerWarning = existingWarning is String ? existingWarning : null;
+
+    // When status() already hit a reader timeout, cap follow-up reader calls
+    // tightly so the whole /dashboard response still completes within ~7.5s.
+    final profilesTimeout = readerWarning != null
+        ? Duration(
+            milliseconds: min(_dashboardProfilesTimeout.inMilliseconds, 2000),
+          )
+        : _dashboardProfilesTimeout;
+    final readersTimeout = readerWarning != null
+        ? Duration(milliseconds: min(_readerOpTimeout.inMilliseconds, 1500))
+        : _readerOpTimeout;
+
+    List<Map<String, Object?>> profiles;
+    try {
+      profiles = await listProfiles().timeout(profilesTimeout);
+      _lastProfilesSnapshot = profiles;
+    } on TimeoutException {
+      _log.warning(
+        '_dashboardPayload(): listProfiles timed out after $profilesTimeout',
+      );
+      readerWarning ??= '读取卡内 eSIM 列表超时，已展示最近缓存快照（建议重启手机 App）';
+      profiles = _lastProfilesSnapshot;
+    } catch (_) {
+      profiles = _lastProfilesSnapshot;
+    }
+
+    List<Map<String, Object?>> readers;
+    try {
+      readers = await listReaders().timeout(readersTimeout);
+    } on TimeoutException {
+      _log.warning(
+        '_dashboardPayload(): listReaders timed out after $readersTimeout',
+      );
+      readerWarning ??= '读卡器扫描超时，已使用最近读卡器缓存';
+      readers = _lastReadersSnapshot;
+    } catch (_) {
+      readers = _lastReadersSnapshot;
+    }
+
+    if (readerWarning != null) {
+      statusMap['readerWarning'] = readerWarning;
+    }
+
     final keepAliveRules = await listKeepAliveRules().catchError(
       (Object _) => const <Map<String, Object?>>[],
     );
-    final vowifi = await _vowifiJson().catchError(
-      (Object _) => const <String, Object?>{'available': false, 'enabled': false},
-    );
-    final history = await _smsRelay.loadHistory().catchError(
-      (Object _) => const <SmsHistoryEntry>[],
-    );
+    final vowifi = await _vowifiJson()
+        .timeout(_statusProbeTimeout)
+        .catchError(
+          (Object _) =>
+              const <String, Object?>{'available': false, 'enabled': false},
+        );
+    final history = await _smsRelay
+        .loadHistory()
+        .timeout(_statusProbeTimeout)
+        .catchError((Object _) => const <SmsHistoryEntry>[]);
     final sortedHistory = history.toList()
       ..sort((a, b) => b.receivedAtMillis.compareTo(a.receivedAtMillis));
-    final guardCapabilities = await _dataGuard.capabilities();
-    final guardStates = await _dataGuard.status();
+    final guardCapabilities = await _dataGuard
+        .capabilities()
+        .timeout(_statusProbeTimeout)
+        .catchError((Object _) => const DataGuardCapabilities.unsupported());
+    final guardStates = await _dataGuard
+        .status()
+        .timeout(_statusProbeTimeout)
+        .catchError((Object _) => const <SubscriptionDataState>[]);
     return {
       'status': statusMap,
       'readers': readers,
       'profiles': profiles,
       'keepAliveRules': keepAliveRules,
       'vowifi': vowifi,
+      if (readerWarning != null) 'readerWarning': readerWarning,
       'messages': sortedHistory.take(20).map((entry) => {
             'id': entry.id,
             'sender': entry.sender,

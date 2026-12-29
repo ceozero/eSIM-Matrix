@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '../adapter/composite_adapter.dart';
 import '../adapter/euicc_adapter.dart';
 import '../adapter/omapi/omapi_safety.dart';
@@ -102,15 +104,23 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     }
   }
 
+  static const Duration _readerListTimeout = Duration(seconds: 7);
+  static const Duration _readerCacheTtl = Duration(seconds: 30);
+  static const Duration _cardResourceTimeout = Duration(seconds: 5);
+  static const Duration _networkRefreshTimeout = Duration(seconds: 4);
+  static const Duration _profileReadTimeout = Duration(seconds: 10);
+
   final CompositeAdapter _adapter;
   late final ProfileManager _manager;
   final NetworkStatusService _networkStatus = const NetworkStatusService();
   final VowifiService _vowifi = const VowifiService();
   List<RemoteProfileEntry>? _cachedProfiles;
   RemoteCardResourceInfo? _cachedResourceInfo;
+  List<Reader>? _cachedReaders;
   String? _cachedReaderId;
   DateTime? _profilesCachedAt;
   DateTime? _resourceCachedAt;
+  DateTime? _readersCachedAt;
   @override
   String? get selectedReaderId => AppSettings().lastSelectedReader;
 
@@ -122,7 +132,9 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
 
   @override
   Future<void> refreshNetworkStatus() async {
-    final update = await _networkStatus.refresh();
+    final update = await _networkStatus.refresh().timeout(
+      _networkRefreshTimeout,
+    );
     if (update != null) _lastSubscriptions = update.subscriptions;
   }
 
@@ -410,33 +422,47 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
 
   @override
   Future<RemoteCardResourceInfo> getCardResourceInfo() async {
+    final now = DateTime.now();
+    final currentId = selectedReaderId;
+    if (_cachedResourceInfo != null &&
+        _resourceCachedAt != null &&
+        now.difference(_resourceCachedAt!) < const Duration(seconds: 30) &&
+        (currentId == null || _cachedReaderId == currentId)) {
+      return _cachedResourceInfo!;
+    }
     try {
-      final reader = await _selectedReader();
-      final now = DateTime.now();
-      if (_cachedResourceInfo != null &&
-          _cachedReaderId == reader.id &&
-          _resourceCachedAt != null &&
-          now.difference(_resourceCachedAt!) < const Duration(seconds: 30)) {
-        return _cachedResourceInfo!;
-      }
-      return await _adapter.runExclusive(() async {
-        await _adapter.connect(reader);
-        final channel = await _manager.openSession();
-        try {
-          final info = await _readResourceInfoOnChannel(channel);
-          _cachedResourceInfo = info;
-          _cachedReaderId = reader.id;
-          _resourceCachedAt = DateTime.now();
-          return info;
-        } finally {
-          try {
-            await channel.close();
-          } catch (_) {}
-        }
-      });
+      return await _loadCardResourceInfo().timeout(_cardResourceTimeout);
+    } on TimeoutException {
+      rethrow;
     } catch (_) {
       return _cachedResourceInfo ?? const RemoteCardResourceInfo();
     }
+  }
+
+  Future<RemoteCardResourceInfo> _loadCardResourceInfo() async {
+    final reader = await _selectedReader();
+    final freshNow = DateTime.now();
+    if (_cachedResourceInfo != null &&
+        _cachedReaderId == reader.id &&
+        _resourceCachedAt != null &&
+        freshNow.difference(_resourceCachedAt!) < const Duration(seconds: 30)) {
+      return _cachedResourceInfo!;
+    }
+    return _adapter.runExclusive(() async {
+      await _adapter.connect(reader);
+      final channel = await _manager.openSession();
+      try {
+        final info = await _readResourceInfoOnChannel(channel);
+        _cachedResourceInfo = info;
+        _cachedReaderId = reader.id;
+        _resourceCachedAt = DateTime.now();
+        return info;
+      } finally {
+        try {
+          await channel.close();
+        } catch (_) {}
+      }
+    });
   }
 
   @override
@@ -499,9 +525,36 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
   static const String _estkAidSe0 = 'A06573746B6D65FFFF4953442D522030';
   static const String _estkAidSe1 = 'A06573746B6D65FFFF4953442D522031';
 
+  Future<List<Reader>> _discoverReaders({bool force = false}) async {
+    final cached = _cachedReaders;
+    final cachedAt = _readersCachedAt;
+    if (!force &&
+        cached != null &&
+        cached.isNotEmpty &&
+        cachedAt != null &&
+        DateTime.now().difference(cachedAt) < _readerCacheTtl) {
+      return cached;
+    }
+    try {
+      final readers = await _adapter
+          .listReaders(force: force)
+          .timeout(_readerListTimeout);
+      if (readers.isNotEmpty || force) {
+        _cachedReaders = readers;
+        _readersCachedAt = DateTime.now();
+      }
+      return readers;
+    } on TimeoutException {
+      if (cached != null && cached.isNotEmpty) {
+        return cached;
+      }
+      rethrow;
+    }
+  }
+
   @override
   Future<List<RemoteReaderEntry>> listReaders() async {
-    final readers = await _adapter.listReaders(force: true);
+    final readers = await _discoverReaders(force: true);
     String? selectedId = AppSettings().lastSelectedReader;
     if ((selectedId == null || !readers.any((r) => r.id == selectedId)) &&
         readers.isNotEmpty) {
@@ -569,7 +622,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
         selected: true,
       );
     }
-    final readers = await _adapter.listReaders(force: true);
+    final readers = await _discoverReaders(force: true);
     if (readers.isEmpty) throw StateError('selected_reader_unavailable');
     Reader? matched;
     final index = int.tryParse(normalized);
@@ -602,9 +655,10 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
     await AppSettings().setLastSelectedReader(matched.id);
     _cachedProfiles = null;
     _cachedResourceInfo = null;
+    _cachedReaders = null;
     _cachedReaderId = null;
     try {
-      await _networkStatus.refresh();
+      await _networkStatus.refresh().timeout(_networkRefreshTimeout);
     } catch (_) {}
     return RemoteReaderEntry(
       id: matched.id,
@@ -615,7 +669,7 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
 
   Future<Reader> _selectedReader() async {
     final readerId = AppSettings().lastSelectedReader;
-    final readers = await _adapter.listReaders(force: true);
+    final readers = await _discoverReaders(force: false);
     if (readerId != null && readerId.isNotEmpty) {
       final matches = readers.where((reader) => reader.id == readerId).toList();
       if (matches.length == 1) return matches.single;
@@ -660,23 +714,23 @@ class LpaRemoteProfileControl implements RemoteProfileControl {
   }
 
   Future<List<RemoteProfileEntry>> _readProfiles(Reader reader) async {
-    return _adapter.runExclusive(() async {
-      await _adapter.connect(reader);
-      final channel = await _manager.openSession();
-      try {
-        final profiles = await _manager.listProfiles(
-          useChannel: channel,
-          requireKnownState: true,
-        );
-        _cachedResourceInfo = await _readResourceInfoOnChannel(channel);
-        _resourceCachedAt = DateTime.now();
-        return profiles
-            .map(_toRemoteProfile)
-            .toList(growable: false);
-      } finally {
-        await channel.close();
-      }
-    });
+    return _adapter
+        .runExclusive(() async {
+          await _adapter.connect(reader);
+          final channel = await _manager.openSession();
+          try {
+            final profiles = await _manager.listProfiles(
+              useChannel: channel,
+              requireKnownState: true,
+            );
+            _cachedResourceInfo = await _readResourceInfoOnChannel(channel);
+            _resourceCachedAt = DateTime.now();
+            return profiles.map(_toRemoteProfile).toList(growable: false);
+          } finally {
+            await channel.close();
+          }
+        })
+        .timeout(_profileReadTimeout);
   }
 
   RemoteProfileEntry _toRemoteProfile(EuiccProfile profile) => RemoteProfileEntry(

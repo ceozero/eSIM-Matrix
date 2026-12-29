@@ -624,6 +624,77 @@ void main() {
       expect(logs, isEmpty);
     });
   });
+
+  group('Reader timeout fallbacks', () {
+    late _Profiles profiles;
+    late _Relay relay;
+    late RemoteGatewayService service;
+    late HttpClient client;
+
+    setUp(() async {
+      SharedPreferences.setMockInitialValues({});
+      await AppSettings().setDataGuardEnabled(true);
+      await AppSettings().setProxyLinkageEnabled(false);
+      profiles = _Profiles();
+      relay = _Relay();
+      service = RemoteGatewayService(
+        smsRelay: relay,
+        profiles: profiles,
+        bindAddress: InternetAddress.loopbackIPv4,
+        statusProbeTimeout: const Duration(milliseconds: 120),
+        readerOpTimeout: const Duration(milliseconds: 120),
+        dashboardProfilesTimeout: const Duration(milliseconds: 120),
+      );
+      client = HttpClient();
+      await service.start();
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+    });
+
+    tearDown(() async {
+      client.close(force: true);
+      await service.stop();
+    });
+
+    Future<HttpClientResponse> get(String path) async {
+      final request = await client.getUrl(
+        Uri.parse('http://127.0.0.1:${RemoteGatewayService.port}$path'),
+      );
+      request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $_token');
+      return request.close();
+    }
+
+    test('hung OMAPI reader degrades gracefully with readerWarning and cached profiles', () async {
+      // Warm snapshot while reader is healthy
+      final warmRes = await get('/api/v1/dashboard');
+      expect(warmRes.statusCode, HttpStatus.ok);
+      final warmBody =
+          jsonDecode(await warmRes.transform(utf8.decoder).join()) as Map;
+      expect((warmBody['profiles'] as List).length, 2);
+      expect(warmBody['readerWarning'], isNull);
+
+      // Simulate wedged OMAPI reader (futures never complete)
+      profiles.hangReader = true;
+
+      final sw = Stopwatch()..start();
+      final statusRes = await get('/api/v1/status');
+      expect(statusRes.statusCode, HttpStatus.ok);
+      final statusBody =
+          jsonDecode(await statusRes.transform(utf8.decoder).join()) as Map;
+      expect(statusBody['gateway'], 'running');
+      expect((statusBody['device'] as Map)['batteryPercent'], 96);
+      expect(statusBody['readerWarning'], isA<String>());
+
+      final dashRes = await get('/api/v1/dashboard');
+      expect(dashRes.statusCode, HttpStatus.ok);
+      final dashBody =
+          jsonDecode(await dashRes.transform(utf8.decoder).join()) as Map;
+      expect(dashBody['readerWarning'], isA<String>());
+      expect((dashBody['profiles'] as List).length, 2);
+      expect((dashBody['readers'] as List).length, 1);
+      expect((dashBody['messages'] as List).length, 2);
+      expect(sw.elapsedMilliseconds, lessThan(3000));
+    });
+  });
 }
 
 class _Profiles implements RemoteProfileControl {
@@ -653,11 +724,16 @@ class _Profiles implements RemoteProfileControl {
   @override
   Stream<NetworkStatusUpdate> get networkUpdates => _networks.stream;
 
+  bool hangReader = false;
+
   @override
   Future<void> refreshNetworkStatus() async {}
 
   @override
-  Future<List<RemoteProfileEntry>> listProfiles() async => _entries;
+  Future<List<RemoteProfileEntry>> listProfiles() async {
+    if (hangReader) return Completer<List<RemoteProfileEntry>>().future;
+    return _entries;
+  }
 
   @override
   Future<void> enableProfile(String iccid) async {
@@ -683,13 +759,18 @@ class _Profiles implements RemoteProfileControl {
   Future<void> renameProfile(String iccid, String nickname) async {}
 
   @override
-  Future<RemoteCardResourceInfo> getCardResourceInfo() async =>
-      const RemoteCardResourceInfo(eid: '89049032005008882600033148712345');
+  Future<RemoteCardResourceInfo> getCardResourceInfo() async {
+    if (hangReader) return Completer<RemoteCardResourceInfo>().future;
+    return const RemoteCardResourceInfo(eid: '89049032005008882600033148712345');
+  }
 
   @override
-  Future<List<RemoteReaderEntry>> listReaders() async => const [
-    RemoteReaderEntry(id: 'reader_0', name: 'SIM2', selected: true),
-  ];
+  Future<List<RemoteReaderEntry>> listReaders() async {
+    if (hangReader) return Completer<List<RemoteReaderEntry>>().future;
+    return const [
+      RemoteReaderEntry(id: 'reader_0', name: 'SIM2', selected: true),
+    ];
+  }
 
   @override
   Future<RemoteReaderEntry> selectReader(String selector) async =>

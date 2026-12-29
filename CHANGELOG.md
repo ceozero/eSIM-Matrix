@@ -2,6 +2,13 @@
 
 All notable changes to **eSIM-Matrix** (formerly eUICC-Nexus, based on upstream NekokoLPA2) are documented in this file.
 
+## [1.4.8+152] - 2026-12-29
+
+### 🛡️ 读卡器与状态接口超时兜底防卡死 (Reader & Status Timeout Guards)
+- **防单一底层 HAL 挂起拖死读卡器扫描**：为 `CompositeAdapter` 中各读卡器传输源（OMAPI / SE HAL / QRTR / OTBridge / ADB Bridge / CCID / TMAPI）增加 6 秒单源探测超时与 3 秒可用性探测超时，避免单一通道卡死导致 `/api/v1/readers`、`/api/v1/status`、`/api/v1/dashboard` 无限期挂起。
+- **读卡器列表短时缓存 + 超时回退**：`LpaRemoteProfileControl` 缓存 30 秒已发现的读卡器列表，避免单次 `/api/v1/dashboard` 重复全量扫描硬件通道；读卡/查资源/刷新网络状态全部加上超时保护。
+- **远程网关状态与看板降级保活**：`RemoteGatewayService` 的 `status()`、`_dashboardPayload()`、`listReaders()` 全面增加超时兜底；当底层 OMAPI 偶发卡住时仍快速返回电量、网络、短信历史与最近一次卡位快照，并附带 `readerWarning` 提示供 Web 控制台与多手机 Hub 精准展示。
+
 ## [v1.4.1] - 2026-11-07 (`1.4.1+141`)
 
 ### 🔍 读卡器诊断不再静默失败 (Reader discovery now explains itself)

@@ -156,6 +156,9 @@ class CompositeAdapter extends BaseAdapter {
         'is not disabled by the ROM (SoC: ${platform.socLabel})';
   }
 
+  static const Duration _sourceProbeTimeout = Duration(seconds: 6);
+  static const Duration _sourceCheckTimeout = Duration(seconds: 3);
+
   Future<List<Reader>> _doListReaders({bool force = false}) async {
     Object? omapiDiscoveryFailure;
     if (force) {
@@ -199,7 +202,7 @@ class CompositeAdapter extends BaseAdapter {
     }) async {
       final timer = Stopwatch()..start();
       try {
-        final found = await list();
+        final found = await list().timeout(_sourceProbeTimeout);
         addReaders(found);
         final soft = softError?.call();
         _log.info(
@@ -342,9 +345,20 @@ class CompositeAdapter extends BaseAdapter {
     if (PlatformX.isAndroid) {
       // Both of these answer an empty list when they cannot run at all, which
       // the report would otherwise show as "ran and found nothing".
-      final platform = await QrtrHost.platformInfo();
-      final shizukuRunning = await QrtrHost.isAvailable();
-      final authorised = shizukuRunning && await QrtrHost.hasPermission();
+      final platform = await QrtrHost.platformInfo().timeout(
+        _sourceCheckTimeout,
+        onTimeout: () => const ReaderPlatformInfo(),
+      );
+      final shizukuRunning = await QrtrHost.isAvailable().timeout(
+        _sourceCheckTimeout,
+        onTimeout: () => false,
+      );
+      final authorised =
+          shizukuRunning &&
+          await QrtrHost.hasPermission().timeout(
+            _sourceCheckTimeout,
+            onTimeout: () => false,
+          );
 
       if (!AppSettings().enableQrtrConnector) {
         skipped('QRTR modem', 'QRTR connector is off in settings');
@@ -409,9 +423,9 @@ class CompositeAdapter extends BaseAdapter {
 
     // 5. NBridge-backed Android secure element access
     if (PlatformX.isAndroid) {
-      final useNBridge = await _nbridgeAdapter.isAvailable(
-        forceRefresh: force,
-      );
+      final useNBridge = await _nbridgeAdapter
+          .isAvailable(forceRefresh: force)
+          .timeout(_sourceCheckTimeout, onTimeout: () => false);
       if (useNBridge) {
         await probe(
           'OTBridge',
@@ -423,7 +437,9 @@ class CompositeAdapter extends BaseAdapter {
       }
 
       // 5b. ADB-bridge-backed access, when a shell helper is connected
-      if (await _adbBridgeAdapter.isAvailable()) {
+      if (await _adbBridgeAdapter
+          .isAvailable()
+          .timeout(_sourceCheckTimeout, onTimeout: () => false)) {
         await probe(
           'ADB bridge',
           () => _adbBridgeAdapter.listReaders(force: force),
