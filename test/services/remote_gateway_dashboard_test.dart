@@ -4,10 +4,12 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:nlpa2/services/app_updater_service.dart';
 import 'package:nlpa2/services/network_status_service.dart';
 import 'package:nlpa2/services/remote_gateway_service.dart';
 import 'package:nlpa2/services/remote_profile_controller.dart';
 import 'package:nlpa2/services/sms_relay_service.dart';
+import 'package:nlpa2/services/update_service.dart';
 import 'package:nlpa2/services/vowifi_platform_service.dart';
 import 'package:nlpa2/settings/app_settings.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -26,6 +28,8 @@ void main() {
   group('Remote gateway REST surface', () {
     late _Profiles profiles;
     late _Relay relay;
+    late _FakeUpdateService fakeUpdateService;
+    late _FakeAppUpdater fakeAppUpdater;
     late RemoteGatewayService service;
     late HttpClient client;
 
@@ -35,9 +39,13 @@ void main() {
       await AppSettings().setProxyLinkageEnabled(false);
       profiles = _Profiles();
       relay = _Relay();
+      fakeUpdateService = _FakeUpdateService();
+      fakeAppUpdater = _FakeAppUpdater();
       service = RemoteGatewayService(
         smsRelay: relay,
         profiles: profiles,
+        updateService: fakeUpdateService,
+        appUpdater: fakeAppUpdater,
         bindAddress: InternetAddress.loopbackIPv4,
       );
       client = HttpClient();
@@ -91,7 +99,9 @@ void main() {
       expect(body, contains('id="login"'));
       expect(body, contains('id="guardBox"'));
       expect(body, contains('id="barkBox"'));
+      expect(body, contains('id="updateBox"'));
       expect(body, contains('/api/v1/dashboard'));
+      expect(body, contains('/api/v1/update'));
       expect(body, contains('/jsqr.js'));
     });
 
@@ -623,6 +633,50 @@ void main() {
       ) as Map)['failures'] as List;
       expect(logs, isEmpty);
     });
+
+    test('update endpoints report release status, start APK/Magisk updates, and gate reboot', () async {
+      final infoRes = await get('/api/v1/update?refresh=1');
+      expect(infoRes.statusCode, HttpStatus.ok);
+      final info = jsonDecode(await infoRes.transform(utf8.decoder).join()) as Map;
+      expect((info['current'] as Map)['build'], 152);
+      expect(info['updateAvailable'], isTrue);
+      expect((info['available'] as Map)['version'], '1.4.9');
+      expect(info['moduleSync'], 'upToDate');
+
+      final badMode = await post('/api/v1/update/apply', payload: {'mode': 'bogus'});
+      expect(badMode.status, HttpStatus.conflict);
+      expect((badMode.body! as Map)['error'], 'invalid_mode');
+
+      final apkApply = await post('/api/v1/update/apply', payload: {'mode': 'apk_root'});
+      expect(apkApply.status, HttpStatus.ok);
+      expect((apkApply.body! as Map)['mode'], 'apk_root');
+      expect(fakeAppUpdater.lastMode, 'apk_root');
+
+      final stateOnlyRes = await get('/api/v1/update?stateOnly=1');
+      expect(stateOnlyRes.statusCode, HttpStatus.ok);
+      final stateOnly =
+          jsonDecode(await stateOnlyRes.transform(utf8.decoder).join()) as Map;
+      expect((stateOnly['job'] as Map)['phase'], 'downloading');
+
+      final modApply = await post(
+        '/api/v1/update/apply',
+        payload: {'mode': 'magisk_module'},
+      );
+      expect(modApply.status, HttpStatus.ok);
+      expect(fakeAppUpdater.lastMode, 'magisk_module');
+
+      final unconfirmedReboot = await post('/api/v1/update/reboot', payload: {});
+      expect(unconfirmedReboot.status, HttpStatus.conflict);
+      expect((unconfirmedReboot.body! as Map)['error'], 'confirm_required');
+
+      final rebooted = await post(
+        '/api/v1/update/reboot',
+        payload: {'confirm': true},
+      );
+      expect(rebooted.status, HttpStatus.ok);
+      expect((rebooted.body! as Map)['rebooting'], isTrue);
+      expect(fakeAppUpdater.rebootCalls, 1);
+    });
   });
 
   group('Reader timeout fallbacks', () {
@@ -979,5 +1033,83 @@ class _Relay extends SmsRelayService {
   Future<int> retryFailedHistory({String? id}) async {
     lastRetriedId = id;
     return 1;
+  }
+}
+
+class _FakeUpdateService extends UpdateService {
+  static const _tplHash =
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+  UpdateInfo? nextUpdate = UpdateInfo(
+    version: '1.4.9',
+    build: 153,
+    url: 'https://github.com/ceozero/eSIM-Matrix/releases/tag/v1.4.9%2B153',
+    downloadUrl:
+        'https://github.com/ceozero/eSIM-Matrix/releases/download/v1.4.9%2B153/app.apk',
+    magiskZipUrl:
+        'https://github.com/ceozero/eSIM-Matrix/releases/download/v1.4.9%2B153/module.zip',
+    magiskTemplateSha256: _tplHash,
+    changelog: 'Fixes and improvements',
+  );
+
+  @override
+  Future<({String version, int build})> getCurrentVersionInfo() async =>
+      (version: '1.4.8', build: 152);
+
+  @override
+  Future<UpdateInfo?> checkForUpdates() async => nextUpdate;
+}
+
+class _FakeAppUpdater extends AppUpdaterService {
+  _FakeAppUpdater() : super(isAndroidOverride: true);
+
+  String? lastMode;
+  int rebootCalls = 0;
+  AppUpdateJobState currentState = const AppUpdateJobState();
+
+  @override
+  Future<AppUpdateCapabilities> getCapabilities() async =>
+      const AppUpdateCapabilities(
+        supported: true,
+        packageName: 'io.github.hg552.esimmatrix.privileged',
+        versionName: '1.4.8',
+        versionCode: 152,
+        canRequestPackageInstalls: true,
+        hasRoot: true,
+        rootManager: 'magisk',
+        canInstallMagiskModule: true,
+        isSystemApp: true,
+        installedModuleVersion: 'v1.4.8',
+        installedModuleVersionCode: 152,
+        installedModuleUpdateJson:
+            'https://github.com/ceozero/eSIM-Matrix/releases/latest/download/magisk_update.json',
+        installedModuleTemplateSha256: _FakeUpdateService._tplHash,
+      );
+
+  @override
+  Future<AppUpdateJobState> getState() async => currentState;
+
+  @override
+  Future<AppUpdateJobState> startUpdate({
+    required UpdateInfo update,
+    String mode = 'auto',
+    bool relaunchActivity = false,
+  }) async {
+    lastMode = mode;
+    currentState = AppUpdateJobState(
+      phase: 'downloading',
+      mode: mode,
+      progress: 0.25,
+      message: '正在下载…',
+      targetVersion: update.version,
+      targetBuild: update.build,
+    );
+    return currentState;
+  }
+
+  @override
+  Future<bool> rebootDevice() async {
+    rebootCalls++;
+    return true;
   }
 }

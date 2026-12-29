@@ -721,6 +721,17 @@
         <div class="banner-progress"><div id="sessionBannerBar" style="width:0%;"></div></div>
       </div>
 
+      <!-- 应用更新速览横幅（检测到新版本或更新进行中时显示） -->
+      <div id="ovUpdateBanner" class="notice hide" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div style="min-width:0;flex:1;">
+          <div style="font-size:13px;font-weight:700;" id="ovUpdateTitle">发现新版本</div>
+          <div class="small-text" id="ovUpdateSub">—</div>
+        </div>
+        <div class="actions" style="margin:0;">
+          <button type="button" class="sm primary" data-act="gotoUpdate">查看 / 一键更新</button>
+        </div>
+      </div>
+
       <!-- 最新验证码速览条 -->
       <div id="ovOtpBar" class="otp-hero hide" style="padding:12px 16px;">
         <div style="min-width:0;">
@@ -775,6 +786,7 @@
             <button type="button" class="sm primary" data-act="kick">📡 踢基带重搜网</button>
             <button type="button" class="sm" data-act="back">🏠 切回默认主卡</button>
             <button type="button" class="sm" data-act="retrySms">🔄 补发短信</button>
+            <button type="button" class="sm" data-act="gotoUpdate">⬆ 检查更新</button>
           </div>
         </div>
 
@@ -1195,6 +1207,20 @@
         </div>
       </div>
 
+      <div class="card" id="updateBox">
+        <div class="card-head">
+          <div>
+            <div class="card-title">应用与 Magisk 模块一键更新</div>
+            <div class="small-text" id="updateSub">支持 Root 免重启覆盖更新 APK，以及 Magisk / KernelSU / APatch 模块同步刷入</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="badge off" id="updateStateBadge">未检查</span>
+            <button type="button" class="sm primary" data-act="checkUpdate">检查更新</button>
+          </div>
+        </div>
+        <div id="updateBody"><div class="empty">点击「检查更新」或打开本页时自动读取版本与更新源状态…</div></div>
+      </div>
+
       <div class="card">
         <div class="card-head">
           <div class="card-title">网关失败诊断记录</div>
@@ -1317,7 +1343,16 @@
     invalid_mode: '不支持的模式参数',
     invalid_config: '配置参数格式有误',
     activation_code_required: '请先填写 LPA 激活码',
-    gateway_stopped: '网关已停止运行'
+    gateway_stopped: '网关已停止运行',
+    no_update_available: '当前已是最新版本，暂无可用更新',
+    update_in_progress: '已有更新任务正在进行中，请稍候',
+    unsupported_platform: '当前运行平台不支持应用内自更新',
+    missing_download_url: '更新源缺少对应的下载链接',
+    confirm_required: '请先确认重启操作',
+    reboot_failed: '触发设备重启失败（请确认 Root 权限）',
+    invalid_url: '更新包链接不在允许的 GitHub 域名列表内',
+    invalid_sha256: '更新源中的 SHA-256 摘要格式无效',
+    update_failed: '更新启动失败'
   };
 
   const S = {
@@ -1329,6 +1364,11 @@
     smsNotify: localStorage.getItem('matrix_sms_notify') === '1',
     proxyDetail: null,
     relayInfo: null,
+    updateInfo: null,
+    updatePollTimer: null,
+    expectApkRootRestart: false,
+    reconnectingFromBuild: 0,
+    reconnectStartedAt: 0,
     logs: [],
     lastSeenOtpKey: null,
     lastSyncAt: 0,
@@ -1492,6 +1532,10 @@
     S.token = '';
     S.data = null;
     S.fullSms = null;
+    S.updateInfo = null;
+    S.expectApkRootRestart = false;
+    S.reconnectingFromBuild = 0;
+    S.reconnectStartedAt = 0;
     sessionStorage.removeItem('matrix_token');
     sessionStorage.removeItem('nexus_token');
     localStorage.removeItem('matrix_token');
@@ -1555,7 +1599,10 @@
     if (page === 'sms') loadFullSms(true);
     if (page === 'network') loadProxyDetail(true);
     if (page === 'notify') loadRelayInfo(true);
-    if (page === 'diagnostics') loadLogs(true);
+    if (page === 'diagnostics') {
+      loadLogs(true);
+      loadUpdateInfo(false, true);
+    }
   }
 
   function openMobileMoreSheet() {
@@ -1732,6 +1779,7 @@
     dRows.push(`<div class="row-line"><span class="row-label">信号强度</span><span class="row-value">${net && net.signalDbm != null ? signalBars(net.signalDbm) + ` <strong>${esc(net.signalDbm)} dBm</strong>` : '—'}</span></div>`);
     dRows.push(`<div class="row-line"><span class="row-label">电量 / 充电</span><span class="row-value">${dev && dev.batteryPercent != null ? `<strong>${esc(dev.batteryPercent)}%</strong> · ${dev.charging ? '⚡ 充电中' : '未充电'}${dev.powerSource ? ' (' + esc(dev.powerSource) + ')' : ''}` : '—'}</span></div>`);
     dRows.push(`<div class="row-line"><span class="row-label">默认主卡</span><span class="row-value"><strong>${esc(st.defaultProfile || '未设置')}</strong></span></div>`);
+    dRows.push(`<div class="row-line"><span class="row-label">应用版本</span><span class="row-value mono"><strong>${st.appVersion ? `v${esc(st.appVersion)} (b${esc(st.appBuild || 0)})` : '—'}</strong></span></div>`);
     dRows.push(`<div class="row-line"><span class="row-label">保号规则 / 订阅数</span><span class="row-value">${esc(kaRules.length || st.keepAliveCount || 0)} 条规则 · ${esc(st.registeredChats || 0)} 个 TG 会话</span></div>`);
     if (st.lastTelegramError) {
       dRows.push(`<div class="row-line"><span class="row-label">最近 TG 错误</span><span class="row-value" style="color:var(--danger);">${esc(st.lastTelegramError)}</span></div>`);
@@ -2192,6 +2240,238 @@
     }
   }
 
+  function fmtBytes(n) {
+    const v = Number(n || 0);
+    if (!v || v < 0) return '—';
+    if (v >= 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+    if (v >= 1024) return `${(v / 1024).toFixed(1)} KB`;
+    return `${v} B`;
+  }
+
+  function renderUpdateBox() {
+    const box = $('#updateBody');
+    const badge = $('#updateStateBadge');
+    const banner = $('#ovUpdateBanner');
+    if (!box) return;
+    const u = S.updateInfo;
+    if (!u) {
+      if (banner) banner.classList.add('hide');
+      return;
+    }
+
+    const cur = u.current || {};
+    const caps = u.capabilities || {};
+    const avail = u.available || null;
+    const job = u.job || { phase: 'idle' };
+    const sync = u.moduleSync || 'notApplicable';
+    const running = job.phase === 'downloading' || job.phase === 'verifying' || job.phase === 'installing';
+    const rebootReq = job.phase === 'reboot_required';
+    const failed = job.phase === 'failed';
+    const reconnecting = S.reconnectingFromBuild > 0;
+
+    if (reconnecting) {
+      setBadge(badge, '等待重启重连…', 'warn');
+    } else if (running) {
+      setBadge(badge, job.phase === 'downloading' ? '下载中' : job.phase === 'verifying' ? '校验中' : '安装中', 'warn');
+    } else if (rebootReq) {
+      setBadge(badge, '待重启生效', 'on');
+    } else if (failed) {
+      setBadge(badge, '更新失败', 'bad');
+    } else if (avail) {
+      setBadge(badge, `有新版本 v${avail.version}`, 'warn');
+    } else {
+      setBadge(badge, '已是最新', 'on');
+    }
+
+    if (banner) {
+      if (reconnecting || running || rebootReq || avail) {
+        banner.classList.remove('hide');
+        if (reconnecting) {
+          $('#ovUpdateTitle').textContent = '新版本覆盖安装中，等待手机网关自动重连…';
+          $('#ovUpdateSub').textContent = '通常需要 3~8 秒，请勿关闭页面';
+        } else if (running) {
+          $('#ovUpdateTitle').textContent = `正在更新至 v${job.targetVersion || (avail && avail.version) || ''}`;
+          $('#ovUpdateSub').textContent = job.message || '正在处理更新…';
+        } else if (rebootReq) {
+          $('#ovUpdateTitle').textContent = 'Magisk 模块已刷入，重启手机后生效';
+          $('#ovUpdateSub').textContent = job.message || '前往「诊断与终端」可一键触发重启';
+        } else if (avail) {
+          $('#ovUpdateTitle').textContent = `发现新版本 v${avail.version} (build ${avail.build})`;
+          $('#ovUpdateSub').textContent = sync === 'templateChanged'
+            ? '包含 Magisk 模块脚本/权限变更，建议刷入模块并重启'
+            : (caps.hasRoot ? '支持 Root 一键免重启覆盖更新 APK' : '前往更新卡片下载安装');
+        }
+      } else {
+        banner.classList.add('hide');
+      }
+    }
+
+    const rows = [];
+    rows.push(`<div class="row-line"><span class="row-label">当前运行版本</span><span class="row-value mono"><strong>v${esc(cur.version || '—')} (build ${esc(cur.build || 0)})</strong></span></div>`);
+    const rootLabel = caps.hasRoot
+      ? `已获取 Root${caps.rootManager ? ` · ${caps.rootManager}` : ''}`
+      : (caps.supported ? '未获取 Root（将拉起系统安装器）' : '当前运行环境不支持本地安装');
+    rows.push(`<div class="row-line"><span class="row-label">安装能力</span><span class="row-value">${esc(rootLabel)}</span></div>`);
+    if (caps.installedModuleVersion || caps.installedModuleVersionCode) {
+      const modInfo = `${caps.installedModuleVersion || '已安装'} (code ${caps.installedModuleVersionCode || '?'})${caps.installedModuleUpdateJson ? ' · 已配 updateJson' : ' · 未配 updateJson'}`;
+      rows.push(`<div class="row-line"><span class="row-label">已装 Magisk 模块</span><span class="row-value mono">${esc(modInfo)}</span></div>`);
+    }
+    if (u.checkedAtMillis) {
+      rows.push(`<div class="row-line"><span class="row-label">最近检查时间</span><span class="row-value">${esc(fmtEpochFull(u.checkedAtMillis))}</span></div>`);
+    }
+
+    let extraHtml = '';
+    if (reconnecting) {
+      extraHtml += `<div class="notice" style="margin-top:12px;">` +
+        `<strong>⏳ 正在等待手机端重启网关服务…</strong><br>` +
+        `<span class="small-text">覆盖安装完成后 :8787 会自动恢复并刷新页面，请稍候。</span>` +
+      `</div>`;
+    } else if (running) {
+      const pct = (job.phase === 'downloading' && typeof job.progress === 'number' && job.progress >= 0)
+        ? Math.min(100, Math.max(2, Math.round(job.progress * 100)))
+        : 100;
+      extraHtml += `<div style="margin-top:12px;">` +
+        `<div class="small-text" style="margin-bottom:6px;font-weight:600;">${esc(job.message || '正在更新…')}${job.phase === 'downloading' && job.progress >= 0 ? ` (${pct}%)` : ''}</div>` +
+        `<div class="banner-progress"><div style="width:${pct}%;"></div></div>` +
+      `</div>`;
+    } else if (rebootReq) {
+      extraHtml += `<div class="notice" style="margin-top:12px;border-color:var(--success);color:var(--success);">` +
+        `✅ ${esc(job.message || 'Magisk 模块已刷入，重启手机后生效。')}` +
+      `</div>`;
+    } else if (failed) {
+      extraHtml += `<div class="notice" style="margin-top:12px;background:var(--danger-soft);border-color:var(--danger-border);color:var(--danger);">` +
+        `❌ ${esc(job.error || job.message || '更新失败')}` +
+      `</div>`;
+    } else if (job.phase === 'installer_opened') {
+      extraHtml += `<div class="notice" style="margin-top:12px;">📱 ${esc(job.message || '已在手机端拉起系统安装器，请在屏幕上确认。')}</div>`;
+    }
+
+    if (avail) {
+      const syncHint = sync === 'templateChanged'
+        ? `<div class="notice" style="margin-top:10px;border-color:var(--warning);color:var(--warning);">⚠️ 本次更新包含 Magisk 模块脚本或权限白名单变更，建议点「一键刷入 Magisk 模块」并重启生效。</div>`
+        : sync === 'legacyModule'
+          ? `<div class="notice" style="margin-top:10px;">ℹ️ 当前面具模块尚未启用 <code>updateJson</code>；建议先刷一次 Magisk 模块，之后在面具里也能原生一键更新（日常仅更 APK 则无需重启）。</div>`
+          : sync === 'upToDate'
+            ? `<div class="notice" style="margin-top:10px;border-color:var(--success);color:var(--success);">⚡ Magisk 模块模板无变更，直接点「一键更新 APK（免重启）」即可保留全部特权权限。</div>`
+            : '';
+
+      extraHtml += `<div style="margin-top:12px;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--surface-2, transparent);">` +
+        `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">` +
+          `<strong>🆕 最新版本：v${esc(avail.version)} (build ${esc(avail.build)})</strong>` +
+          `<span class="small-text mono">${avail.apkSize ? `APK ${esc(fmtBytes(avail.apkSize))}` : ''}${avail.magiskZipSize ? ` · ZIP ${esc(fmtBytes(avail.magiskZipSize))}` : ''}</span>` +
+        `</div>` +
+        syncHint +
+        (avail.changelog ? `<pre class="small-text" style="white-space:pre-wrap;margin:10px 0 0;font-family:inherit;line-height:1.5;">${esc(avail.changelog)}</pre>` : '') +
+      `</div>`;
+    } else if (!running && !reconnecting) {
+      extraHtml += `<div class="small-text" style="margin-top:10px;">当前运行版本已是最新，无需更新。</div>`;
+    }
+
+    const acts = [];
+    if (rebootReq) {
+      acts.push(`<button type="button" class="sm danger" data-act="rebootForUpdate">🔄 立即重启手机生效</button>`);
+    } else if (!running && !reconnecting && avail) {
+      const preferMagisk = caps.canInstallMagiskModule && avail.magiskZipUrl && sync === 'templateChanged';
+      if (caps.supported && avail.downloadUrl) {
+        const apkLabel = caps.hasRoot ? '⚡ 一键更新 APK（免重启）' : '⬇ 手机端下载安装 APK';
+        acts.push(`<button type="button" class="sm ${preferMagisk ? '' : 'primary'}" data-act="applyUpdateApk">${apkLabel}</button>`);
+      }
+      if (caps.canInstallMagiskModule && avail.magiskZipUrl) {
+        acts.push(`<button type="button" class="sm ${preferMagisk ? 'primary' : ''}" data-act="applyUpdateMagisk">🧩 一键刷入 Magisk 模块</button>`);
+      }
+      if (avail.url) {
+        acts.push(`<a class="sm" style="text-decoration:none;display:inline-flex;align-items:center;" href="${esc(avail.url)}" target="_blank" rel="noopener">↗ GitHub Release</a>`);
+      }
+    }
+
+    box.innerHTML = rows.join('') + extraHtml + (acts.length ? `<div class="actions" style="margin-top:12px;">${acts.join('')}</div>` : '');
+  }
+
+  function stopUpdatePoll() {
+    if (S.updatePollTimer) {
+      clearInterval(S.updatePollTimer);
+      S.updatePollTimer = null;
+    }
+  }
+
+  function startUpdatePoll() {
+    stopUpdatePoll();
+    S.updatePollTimer = setInterval(async () => {
+      if (!S.token) { stopUpdatePoll(); return; }
+      try {
+        const r = await api('/api/v1/update?stateOnly=1');
+        const newBuild = r && r.current ? Number(r.current.build || 0) : 0;
+        if (S.reconnectingFromBuild > 0 && newBuild > S.reconnectingFromBuild) {
+          S.expectApkRootRestart = false;
+          S.reconnectingFromBuild = 0;
+          S.reconnectStartedAt = 0;
+          stopUpdatePoll();
+          toast(`🎉 已自动更新并重连至 v${r.current.version} (build ${newBuild})！`);
+          await loadUpdateInfo(true, true);
+          await refresh(true);
+          return;
+        }
+        S.updateInfo = { ...(S.updateInfo || {}), ...r };
+        const phase = r && r.job ? r.job.phase : 'idle';
+        const mode = r && r.job ? r.job.mode : '';
+        if (phase === 'installing' && mode === 'apk_root' && S.reconnectingFromBuild === 0) {
+          S.expectApkRootRestart = true;
+          S.reconnectingFromBuild = newBuild || (S.data && S.data.status ? Number(S.data.status.appBuild || 0) : 1);
+          S.reconnectStartedAt = Date.now();
+        }
+        if (phase === 'failed') {
+          S.expectApkRootRestart = false;
+          S.reconnectingFromBuild = 0;
+          S.reconnectStartedAt = 0;
+        }
+        renderUpdateBox();
+        if (phase !== 'downloading' && phase !== 'verifying' && phase !== 'installing' && S.reconnectingFromBuild === 0) {
+          S.expectApkRootRestart = false;
+          stopUpdatePoll();
+          if (phase === 'reboot_required') {
+            toast('Magisk 模块已刷入，重启手机后生效');
+          } else if (phase === 'failed') {
+            toast(`更新失败：${(r.job && r.job.error) || '未知错误'}`, true);
+          }
+        }
+      } catch (_) {
+        // When apk_root runs `pm install -r`, :8787 briefly restarts for ~3-8s.
+        if (S.expectApkRootRestart && S.reconnectingFromBuild === 0) {
+          const curBuild = (S.updateInfo && S.updateInfo.current && Number(S.updateInfo.current.build || 0))
+            || (S.data && S.data.status ? Number(S.data.status.appBuild || 0) : 0);
+          S.reconnectingFromBuild = curBuild || 1;
+          S.reconnectStartedAt = Date.now();
+        }
+        if (S.reconnectingFromBuild > 0) {
+          if (Date.now() - S.reconnectStartedAt > 75000) {
+            S.expectApkRootRestart = false;
+            S.reconnectingFromBuild = 0;
+            stopUpdatePoll();
+            toast('等待网关重连超时，请手动刷新页面查看更新结果', true);
+          }
+          renderUpdateBox();
+        }
+      }
+    }, 1000);
+  }
+
+  async function loadUpdateInfo(forceRefresh, quiet) {
+    try {
+      const r = await api(forceRefresh ? '/api/v1/update?refresh=1' : '/api/v1/update');
+      S.updateInfo = r;
+      renderUpdateBox();
+      const phase = r && r.job ? r.job.phase : 'idle';
+      if (phase === 'downloading' || phase === 'verifying' || phase === 'installing') {
+        startUpdatePoll();
+      }
+      if (!quiet) {
+        toast(r.updateAvailable ? `发现新版本 v${r.available.version} (b${r.available.build})` : '当前已是最新版本');
+      }
+    } catch (e) {
+      if (!quiet) toast('检查更新失败：' + errText(e), true);
+    }
+  }
+
   async function loadLogs(quiet) {
     try {
       const r = await api('/api/v1/logs');
@@ -2472,6 +2752,7 @@
   function stopTimers() {
     if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; }
     if (S.tickTimer) { clearInterval(S.tickTimer); S.tickTimer = null; }
+    stopUpdatePoll();
   }
 
   /* ---------- Global Event Wiring ---------- */
@@ -2847,6 +3128,58 @@
       $('#bKey').value = '';
       await refresh(true);
     }, 'Bark 配置已清除');
+    if (act === 'gotoUpdate') {
+      switchPage('diagnostics');
+      loadUpdateInfo(true, false);
+      return;
+    }
+    if (act === 'checkUpdate') return run(() => loadUpdateInfo(true, false));
+    if (act === 'applyUpdateApk') return run(async () => {
+      const caps = (S.updateInfo && S.updateInfo.capabilities) || {};
+      const mode = caps.hasRoot ? 'apk_root' : 'apk_system_installer';
+      const r = await api('/api/v1/update/apply', 'POST', { mode, relaunchActivity: false });
+      if (S.updateInfo) S.updateInfo.job = r.job;
+      S.expectApkRootRestart = (mode === 'apk_root');
+      S.reconnectingFromBuild = 0;
+      S.reconnectStartedAt = 0;
+      renderUpdateBox();
+      startUpdatePoll();
+    }, '已开始下载并更新 APK');
+    if (act === 'applyUpdateMagisk') return run(async () => {
+      const r = await api('/api/v1/update/apply', 'POST', { mode: 'magisk_module' });
+      if (S.updateInfo) S.updateInfo.job = r.job;
+      S.expectApkRootRestart = false;
+      S.reconnectingFromBuild = 0;
+      S.reconnectStartedAt = 0;
+      renderUpdateBox();
+      startUpdatePoll();
+    }, '已开始下载并刷入 Magisk 模块');
+    if (act === 'rebootForUpdate') {
+      openModal({
+        title: '确认重启手机',
+        sub: 'Magisk 模块已刷入就绪，重启后 :8787 网关会自动恢复（约 30~60 秒）。',
+        html: `<div class="actions" style="justify-content:flex-end;">` +
+          `<button type="button" class="ghost" data-close>取消</button>` +
+          `<button type="button" class="danger" id="doRebootBtn">确认重启</button>` +
+          `</div>`,
+        onMount(mask, close) {
+          $('[data-close]', mask).addEventListener('click', close);
+          $('#doRebootBtn', mask).addEventListener('click', async () => {
+            const rb = $('#doRebootBtn', mask);
+            rb.disabled = true;
+            try {
+              await api('/api/v1/update/reboot', 'POST', { confirm: true });
+              close();
+              toast('已下发重启指令，请稍候 30~60 秒后刷新');
+            } catch (e) {
+              toast('重启失败：' + errText(e), true);
+              rb.disabled = false;
+            }
+          });
+        }
+      });
+      return;
+    }
     if (act === 'loadLogs') return run(() => loadLogs(false), '诊断日志已刷新');
     if (act === 'copyLogs') { copyText(JSON.stringify(S.logs || [], null, 2), '诊断日志 JSON'); return; }
     if (act === 'clearLogs') return run(async () => {

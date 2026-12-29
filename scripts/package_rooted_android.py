@@ -2,6 +2,7 @@
 """Package the full privileged app for systemless installation."""
 
 import argparse
+import hashlib
 from pathlib import Path
 import re
 import zipfile
@@ -12,12 +13,20 @@ PERMISSION_PATH = "system/etc/permissions/privapp-permissions-io.github.hg552.es
 DEFAULT_PERMISSION_PATH = (
     "system/etc/default-permissions/default-permissions-io.github.hg552.esimmatrix.xml"
 )
+TEMPLATE_SHA256_PATH = "template_sha256"
+TEMPLATE_HASH_INPUTS = (
+    "customize.sh",
+    "service.sh",
+    "privapp-permissions-io.github.hg552.esimmatrix.xml",
+    "default-permissions-io.github.hg552.esimmatrix.xml",
+)
 LF_TEXT_FILES = {
     "module.prop",
     "customize.sh",
     "service.sh",
     PERMISSION_PATH,
     DEFAULT_PERMISSION_PATH,
+    TEMPLATE_SHA256_PATH,
     "META-INF/com/google/android/update-binary",
     "META-INF/com/google/android/updater-script",
 }
@@ -27,7 +36,30 @@ def _read_lf(path: Path) -> bytes:
     return path.read_bytes().replace(b"\r\n", b"\n")
 
 
-def package(apk, output, version, template=ROOT / "magisk_template"):
+def compute_template_sha256(template: Path = ROOT / "magisk_template") -> str:
+    """Hash static Magisk module scripts and permission XMLs.
+
+    When this digest stays unchanged between two releases, an in-place APK
+    overwrite update preserves privileged permissions without re-flashing the
+    Magisk zip or rebooting the phone.
+    """
+    digest = hashlib.sha256()
+    for name in sorted(TEMPLATE_HASH_INPUTS):
+        data = _read_lf(Path(template) / name)
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(data)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def package(
+    apk,
+    output,
+    version,
+    template=ROOT / "magisk_template",
+    update_json_url=None,
+):
     match = re.fullmatch(r"(\d+\.\d+\.\d+)\+(\d+)", version)
     if match is None:
         raise ValueError("Expected an app version such as 2.4.0+600")
@@ -36,13 +68,26 @@ def package(apk, output, version, template=ROOT / "magisk_template"):
     with zipfile.ZipFile(apk) as source:
         if "AndroidManifest.xml" not in source.namelist():
             raise ValueError("APK has no AndroidManifest.xml")
+    template = Path(template)
     prop = (template / "module.prop").read_text(encoding="utf-8")
     prop = re.sub(r"^version=.*$", f"version=v{match[1]}", prop, flags=re.M)
     prop = re.sub(r"^versionCode=.*$", f"versionCode={match[2]}", prop, flags=re.M)
+    if update_json_url:
+        if re.search(r"^updateJson=.*$", prop, flags=re.M):
+            prop = re.sub(
+                r"^updateJson=.*$",
+                lambda _: f"updateJson={update_json_url}",
+                prop,
+                flags=re.M,
+            )
+        else:
+            prop = prop.rstrip("\r\n") + f"\nupdateJson={update_json_url}\n"
+    template_sha256 = compute_template_sha256(template)
     files = {
         "module.prop": prop.replace("\r\n", "\n").encode("utf-8"),
         "customize.sh": _read_lf(template / "customize.sh"),
         "service.sh": _read_lf(template / "service.sh"),
+        TEMPLATE_SHA256_PATH: f"{template_sha256}\n".encode("utf-8"),
         PERMISSION_PATH: _read_lf(template / "privapp-permissions-io.github.hg552.esimmatrix.xml"),
         DEFAULT_PERMISSION_PATH: _read_lf(
             template / "default-permissions-io.github.hg552.esimmatrix.xml"
@@ -70,8 +115,16 @@ def main():
     parser.add_argument("--apk", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--update-json-url", default=None)
     args = parser.parse_args()
-    print(package(args.apk, args.output, args.version))
+    print(
+        package(
+            args.apk,
+            args.output,
+            args.version,
+            update_json_url=args.update_json_url,
+        )
+    )
 
 
 if __name__ == "__main__":

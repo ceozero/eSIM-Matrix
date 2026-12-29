@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'lib/**'
+      - 'assets/web/**'
       - 'android/**'
       - 'magisk_template/**'
       - 'scripts/**'
@@ -54,24 +55,35 @@ jobs:
       - name: Analyze and run gateway unit tests
         run: |
           flutter pub get
-          dart analyze lib/services/remote_gateway_service.dart lib/services/remote_profile_controller.dart lib/services/sms_relay_service.dart lib/pages/sms_relay_page.dart
-          flutter test test/services/remote_gateway_dashboard_test.dart test/services/remote_gateway_service_test.dart test/services/sms_relay_service_test.dart
+          dart analyze lib/services/remote_gateway_service.dart lib/services/remote_profile_controller.dart lib/services/sms_relay_service.dart lib/services/update_service.dart lib/services/app_updater_service.dart lib/utils/update_utils.dart lib/pages/sms_relay_page.dart
+          flutter test test/services/remote_gateway_dashboard_test.dart test/services/remote_gateway_service_test.dart test/services/sms_relay_service_test.dart test/services/update_feed_test.dart test/services/update_feed_selection_test.dart test/services/app_updater_service_test.dart
+          python3 -m unittest discover -s test/scripts -p 'test_*.py'
 
       - name: Build Privileged APK (single clean reproducible pass)
         run: |
           python3 scripts/reproduce_community.py --variant privileged --output build/reproduced
           mkdir -p dist
           APK="build/reproduced/community.apk"
-          cp "$APK" "dist/${ANDROID_ARTIFACT_PREFIX}-${{ steps.meta.outputs.version_clean }}-arm64-v8a.apk"
+          APK_OUT="dist/${ANDROID_ARTIFACT_PREFIX}-${{ steps.meta.outputs.version_clean }}-arm64-v8a.apk"
+          ZIP_OUT="dist/${ANDROID_ARTIFACT_PREFIX}-${{ steps.meta.outputs.version_clean }}-magisk.zip"
+          cp "$APK" "$APK_OUT"
           python3 scripts/package_rooted_android.py \
             --apk "$APK" \
-            --output "dist/${ANDROID_ARTIFACT_PREFIX}-${{ steps.meta.outputs.version_clean }}-magisk.zip" \
-            --version "${{ steps.meta.outputs.version }}"
+            --output "$ZIP_OUT" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --update-json-url "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/magisk_update.json"
+          python3 scripts/generate_privileged_update_feeds.py \
+            --apk "$APK_OUT" \
+            --magisk-zip "$ZIP_OUT" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --signer-file "build/reproduced/signer.txt" \
+            --out-dir "dist"
 
       - name: Run Android Kotlin relay unit tests
         run: |
           cd android
-          ./gradlew :app:testPrivilegedDebugUnitTest --tests "io.github.hg552.esimmatrix.BarkPushClientTest" --tests "io.github.hg552.esimmatrix.SmsRelayEndpointValidatorTest" --tests "io.github.hg552.esimmatrix.TelegramBotClientTest"
+          ./gradlew :app:testPrivilegedDebugUnitTest --tests "io.github.hg552.esimmatrix.BarkPushClientTest" --tests "io.github.hg552.esimmatrix.SmsRelayEndpointValidatorTest" --tests "io.github.hg552.esimmatrix.TelegramBotClientTest" --tests "io.github.hg552.esimmatrix.AppUpdateValidationTest"
 
       - name: Publish directly to GitHub Release
         env:

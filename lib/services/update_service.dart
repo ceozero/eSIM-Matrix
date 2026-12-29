@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
+import '../config.dart';
 import '../settings/app_settings.dart';
 import '../utils/platform_adapter.dart';
 import 'package:logging/logging.dart';
@@ -12,6 +13,12 @@ class UpdateInfo {
   final int build;
   final String url;
   final String? downloadUrl;
+  final String? magiskZipUrl;
+  final String? apkSha256;
+  final int? apkSize;
+  final String? magiskZipSha256;
+  final int? magiskZipSize;
+  final String? magiskTemplateSha256;
   final String? changelog;
 
   UpdateInfo({
@@ -19,28 +26,86 @@ class UpdateInfo {
     required this.build,
     required this.url,
     this.downloadUrl,
+    this.magiskZipUrl,
+    this.apkSha256,
+    this.apkSize,
+    this.magiskZipSha256,
+    this.magiskZipSize,
+    this.magiskTemplateSha256,
     this.changelog,
   });
+
+  Map<String, Object?> toJson() => {
+    'version': version,
+    'build': build,
+    'url': url,
+    'downloadUrl': ?downloadUrl,
+    'magiskZipUrl': ?magiskZipUrl,
+    'apkSha256': ?apkSha256,
+    'apkSize': ?apkSize,
+    'magiskZipSha256': ?magiskZipSha256,
+    'magiskZipSize': ?magiskZipSize,
+    'magiskTemplateSha256': ?magiskTemplateSha256,
+    'changelog': ?changelog,
+  };
 }
 
 class UpdateService {
+  UpdateService({
+    String? configUrlOverride,
+    http.Client? httpClient,
+  }) : _configUrlOverride = configUrlOverride,
+       _httpClient = httpClient;
+
   static final Logger _log = Logger('UpdateService');
 
-  /// This fork publishes its own feed; upstream's file would advertise
-  /// upstream builds under a different package name.
+  /// Standard multi-channel feed.
   static const String _defaultConfigUrl =
       'https://raw.githubusercontent.com/hg552/eSIM-Matrix/main/update_feed.json';
+
+  /// Privileged Magisk/Rooted release feed published directly on GitHub Releases
+  /// (`releases/latest/download/...` avoids the 60 req/hr GitHub REST API cap).
+  static const String _defaultPrivilegedConfigUrl =
+      'https://github.com/ceozero/eSIM-Matrix/releases/latest/download/privileged_update_feed.json';
 
   /// Set with `--dart-define=APP_UPDATE_FEED_URL=...` at build time.
   static const String _configuredConfigUrl = String.fromEnvironment(
     'APP_UPDATE_FEED_URL',
   );
 
+  final String? _configUrlOverride;
+  final http.Client? _httpClient;
+
   /// The feed this build reads.
-  static String get configUrl =>
-      _configuredConfigUrl.isEmpty ? _defaultConfigUrl : _configuredConfigUrl;
+  static String get configUrl {
+    if (_configuredConfigUrl.isNotEmpty) return _configuredConfigUrl;
+    if (kIsPrivileged) return _defaultPrivilegedConfigUrl;
+    return _defaultConfigUrl;
+  }
+
+  String get effectiveConfigUrl {
+    final override = _configUrlOverride;
+    if (override != null && override.isNotEmpty) return override;
+    return configUrl;
+  }
 
   static const _certChannel = MethodChannel('ee.nekoko.certificate_plugin');
+
+  Future<({String version, int build})> getCurrentVersionInfo() async {
+    final settings = AppSettings();
+    final fallbackBuild = int.tryParse(settings.buildNumber) ?? 0;
+    try {
+      final packageInfo = await PackageInfo.fromPlatform();
+      final pkgBuild = int.tryParse(packageInfo.buildNumber);
+      final pkgVersion = packageInfo.version.trim();
+      return (
+        version: pkgVersion.isNotEmpty ? pkgVersion : settings.version,
+        build: (pkgBuild != null && pkgBuild > 0) ? pkgBuild : fallbackBuild,
+      );
+    } catch (_) {
+      return (version: settings.version, build: fallbackBuild);
+    }
+  }
 
   Future<UpdateInfo?> checkForUpdates() async {
     try {
@@ -52,13 +117,20 @@ class UpdateService {
         return null;
       }
 
-      final response = await http.get(Uri.parse(configUrl));
+      final uri = Uri.parse(effectiveConfigUrl);
+      final response = _httpClient != null
+          ? await _httpClient.get(uri)
+          : await http.get(uri);
       if (response.statusCode != 200) {
         _log.warning('Failed to fetch update config: ${response.statusCode}');
         return null;
       }
 
       final config = jsonDecode(response.body);
+      if (config is! Map) {
+        _log.warning('Update feed root is not a JSON object');
+        return null;
+      }
 
       String platformKey = os;
       if (os == 'android') {
@@ -125,13 +197,31 @@ class UpdateService {
     return selected == null ? null : _mapToUpdateInfo(selected);
   }
 
-  UpdateInfo _mapToUpdateInfo(dynamic data) {
+  UpdateInfo _mapToUpdateInfo(Map<String, dynamic> data) {
+    String? nonEmptyString(Object? value) {
+      if (value is! String) return null;
+      final trimmed = value.trim();
+      return trimmed.isEmpty ? null : trimmed;
+    }
+
+    int? positiveInt(Object? value) {
+      if (value is int && value > 0) return value;
+      if (value is num && value > 0) return value.toInt();
+      return null;
+    }
+
     return UpdateInfo(
-      version: data['version'] ?? 'Unknown',
-      build: data['build'] ?? 0,
-      url: data['url'] ?? '',
-      downloadUrl: data['download_url'],
-      changelog: data['changelog'],
+      version: nonEmptyString(data['version']) ?? 'Unknown',
+      build: data['build'] is num ? (data['build'] as num).toInt() : 0,
+      url: nonEmptyString(data['url']) ?? '',
+      downloadUrl: nonEmptyString(data['download_url']),
+      magiskZipUrl: nonEmptyString(data['magisk_zip_url']),
+      apkSha256: nonEmptyString(data['apk_sha256']),
+      apkSize: positiveInt(data['apk_size']),
+      magiskZipSha256: nonEmptyString(data['magisk_zip_sha256']),
+      magiskZipSize: positiveInt(data['magisk_zip_size']),
+      magiskTemplateSha256: nonEmptyString(data['magisk_template_sha256']),
+      changelog: nonEmptyString(data['changelog']),
     );
   }
 

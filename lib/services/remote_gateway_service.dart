@@ -14,6 +14,7 @@ import '../utils/zxing_decoder.dart'
 import '../adapter/omapi/omapi_safety.dart';
 import 'update_notifier.dart';
 import 'update_service.dart';
+import 'app_updater_service.dart';
 import 'remote_profile_controller.dart';
 import 'sms_relay_service.dart';
 import 'network_status_service.dart';
@@ -126,6 +127,8 @@ class RemoteGatewayService {
   RemoteGatewayService({
     SmsRelayService smsRelay = const SmsRelayService(),
     RemoteProfileControl? profiles,
+    UpdateService? updateService,
+    AppUpdaterService? appUpdater,
     @visibleForTesting InternetAddress? bindAddress,
     @visibleForTesting List<Duration>? autoRevertRetryBackoffs,
     @visibleForTesting Duration? statusProbeTimeout,
@@ -133,6 +136,8 @@ class RemoteGatewayService {
     @visibleForTesting Duration? dashboardProfilesTimeout,
   }) : _smsRelay = smsRelay,
        _profiles = profiles ?? LpaRemoteProfileControl(),
+       _updateService = updateService ?? UpdateService(),
+       _appUpdater = appUpdater ?? AppUpdaterService.instance,
        _bindAddressOverride = bindAddress,
        _autoRevertRetryBackoffs =
            autoRevertRetryBackoffs ?? _defaultAutoRevertRetryBackoffs,
@@ -164,6 +169,11 @@ class RemoteGatewayService {
 
   final SmsRelayService _smsRelay;
   final RemoteProfileControl _profiles;
+  final UpdateService _updateService;
+  final AppUpdaterService _appUpdater;
+  UpdateInfo? _cachedAvailableUpdate;
+  int? _lastUpdateCheckAtMillis;
+  AppUpdateCapabilities? _cachedUpdateCapabilities;
 
   /// The card control the gateway drives.
   ///
@@ -473,6 +483,8 @@ class RemoteGatewayService {
     } catch (_) {}
     return {
       'gateway': _running ? 'running' : 'stopped',
+      'appVersion': AppSettings().version,
+      'appBuild': int.tryParse(AppSettings().buildNumber) ?? 0,
       'apiUrl': apiUrl,
       'selectedReader': _profiles.selectedReaderId,
       'defaultProfile': savedDefault?.alias,
@@ -1924,6 +1936,8 @@ class RemoteGatewayService {
       return;
     }
     if (update == null) return;
+    _cachedAvailableUpdate = update;
+    _lastUpdateCheckAtMillis = DateTime.now().millisecondsSinceEpoch;
     if (!UpdateNotifier.shouldNotify(update)) return;
 
     final config = _configuration;
@@ -2925,6 +2939,36 @@ class RemoteGatewayService {
           'status': 'cleared',
           'failures': const <Map<String, Object?>>[],
         });
+      } else if (request.method == 'GET' && path == '/api/v1/update') {
+        final refresh = request.uri.queryParameters['refresh'] == '1';
+        final stateOnly = request.uri.queryParameters['stateOnly'] == '1';
+        await _writeJson(
+          request.response,
+          HttpStatus.ok,
+          await getUpdateInfo(refresh: refresh, stateOnly: stateOnly),
+        );
+      } else if (request.method == 'POST' && path == '/api/v1/update/apply') {
+        final body = await _readJsonBody(request);
+        final rawMode = body['mode'];
+        if (rawMode != null && rawMode is! String) {
+          throw const RemoteGatewayException('invalid_mode');
+        }
+        final mode = rawMode is String && rawMode.trim().isNotEmpty
+            ? rawMode.trim()
+            : 'auto';
+        final relaunch = body['relaunchActivity'] == true;
+        await _writeJson(
+          request.response,
+          HttpStatus.ok,
+          await applyAppUpdate(mode: mode, relaunchActivity: relaunch),
+        );
+      } else if (request.method == 'POST' && path == '/api/v1/update/reboot') {
+        final body = await _readJsonBody(request);
+        await _writeJson(
+          request.response,
+          HttpStatus.ok,
+          await rebootForUpdate(confirm: body['confirm'] == true),
+        );
       } else {
         await _writeJson(request.response, HttpStatus.notFound, {'error': 'not_found'});
       }
@@ -2940,6 +2984,108 @@ class RemoteGatewayService {
       } catch (_) {
         await request.response.close();
       }
+    }
+  }
+
+  Future<Map<String, Object?>> getUpdateInfo({
+    bool refresh = false,
+    bool stateOnly = false,
+  }) async {
+    final current = await _updateService.getCurrentVersionInfo();
+    final job = await _appUpdater.getState();
+
+    if (!stateOnly) {
+      final caps = await _appUpdater.getCapabilities().timeout(
+        const Duration(seconds: 6),
+        onTimeout: () => const AppUpdateCapabilities.unsupported(),
+      );
+      _cachedUpdateCapabilities = caps;
+      if (refresh || _lastUpdateCheckAtMillis == null) {
+        final found = await _updateService
+            .checkForUpdates()
+            .timeout(const Duration(seconds: 12), onTimeout: () => null);
+        _cachedAvailableUpdate = found;
+        _lastUpdateCheckAtMillis = DateTime.now().millisecondsSinceEpoch;
+      }
+    }
+
+    final caps =
+        _cachedUpdateCapabilities ?? const AppUpdateCapabilities.unsupported();
+    final available = _cachedAvailableUpdate;
+    final sync = evaluateMagiskModuleSync(
+      capabilities: caps,
+      update: available,
+    );
+    final availableJson = available?.toJson();
+    final checkedAtMillis = _lastUpdateCheckAtMillis;
+
+    return {
+      'current': {'version': current.version, 'build': current.build},
+      'feedUrl': _updateService.effectiveConfigUrl,
+      'checkedAtMillis': ?checkedAtMillis,
+      'updateAvailable': available != null,
+      'available': ?availableJson,
+      'capabilities': caps.toJson(),
+      'moduleSync': sync.name,
+      'job': job.toJson(),
+    };
+  }
+
+  Future<Map<String, Object?>> applyAppUpdate({
+    String mode = 'auto',
+    bool relaunchActivity = false,
+  }) async {
+    const allowedModes = <String>{
+      'auto',
+      'apk_root',
+      'apk_system_installer',
+      'magisk_module',
+    };
+    if (!allowedModes.contains(mode)) {
+      throw const RemoteGatewayException('invalid_mode');
+    }
+    var target = _cachedAvailableUpdate;
+    if (target == null) {
+      target = await _updateService
+          .checkForUpdates()
+          .timeout(const Duration(seconds: 12), onTimeout: () => null);
+      _cachedAvailableUpdate = target;
+      _lastUpdateCheckAtMillis = DateTime.now().millisecondsSinceEpoch;
+    }
+    if (target == null) {
+      throw const RemoteGatewayException('no_update_available');
+    }
+    try {
+      final job = await _appUpdater.startUpdate(
+        update: target,
+        mode: mode,
+        relaunchActivity: relaunchActivity,
+      );
+      return {
+        'status': 'started',
+        'mode': job.mode,
+        'job': job.toJson(),
+        'update': target.toJson(),
+      };
+    } on PlatformException catch (error) {
+      final code = error.code.trim().toLowerCase();
+      throw RemoteGatewayException(code.isEmpty ? 'update_failed' : code);
+    }
+  }
+
+  Future<Map<String, Object?>> rebootForUpdate({required bool confirm}) async {
+    if (!confirm) {
+      throw const RemoteGatewayException('confirm_required');
+    }
+    try {
+      final ok = await _appUpdater.rebootDevice();
+      if (!ok) {
+        throw const RemoteGatewayException('reboot_failed');
+      }
+      return {'status': 'rebooting', 'rebooting': true};
+    } on PlatformException catch (error) {
+      final code = error.code.trim().toLowerCase();
+      throw RemoteGatewayException(code.isEmpty ? 'reboot_failed' : code);
     }
   }
 

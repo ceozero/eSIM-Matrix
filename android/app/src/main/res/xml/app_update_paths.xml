@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Exposes only verified self-update APKs copied into the app's own cache
+     directory to the platform package installer. -->
+<paths>
+    <cache-path name="app_updates" path="app_updates/" />
+</paths>

@@ -103,6 +103,19 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/shizuku_install_paths" />
         </provider>
+
+        <!-- Hands a verified self-update APK to the system installer when not
+             using root silent installation. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.app_update"
+            android:enabled="true"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/app_update_paths" />
+        </provider>
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

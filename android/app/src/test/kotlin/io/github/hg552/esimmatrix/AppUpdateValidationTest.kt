@@ -1,0 +1,142 @@
+package io.github.hg552.esimmatrix
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AppUpdateValidationTest {
+    @Test
+    fun allowsHttpsGithubReleaseAndAssetHosts() {
+        listOf(
+            "https://github.com/ceozero/eSIM-Matrix/releases/download/v1.4.8%2B152/app.apk",
+            "https://objects.githubusercontent.com/github-production-release-asset/foo.apk?sig=1",
+            "https://release-assets.githubusercontent.com/asset.zip",
+            "https://raw.githubusercontent.com/ceozero/eSIM-Matrix/main/update_feed.json",
+        ).forEach { url ->
+            assertTrue("expected allowed: $url", AppUpdateValidation.isAllowedDownloadUrl(url))
+        }
+    }
+
+    @Test
+    fun rejectsInsecureOrForeignHostsAndUserinfoSpoofing() {
+        listOf(
+            null,
+            "",
+            "http://github.com/ceozero/eSIM-Matrix/releases/download/v1/app.apk",
+            "https://evil.example/app.apk",
+            "https://github.com.evil.example/app.apk",
+            "https://github.com@evil.example/app.apk",
+            "https://user@github.com/app.apk",
+        ).forEach { url ->
+            assertFalse("expected rejected: $url", AppUpdateValidation.isAllowedDownloadUrl(url))
+        }
+    }
+
+    @Test
+    fun validatesPackageSizeRangeForPrivilegedBuilds() {
+        assertFalse(AppUpdateValidation.isPlausiblePackageSize(0))
+        assertFalse(AppUpdateValidation.isPlausiblePackageSize(50_000))
+        assertTrue(AppUpdateValidation.isPlausiblePackageSize(33_260_921))
+        assertTrue(AppUpdateValidation.isPlausiblePackageSize(62_794_901))
+        assertFalse(AppUpdateValidation.isPlausiblePackageSize(AppUpdateValidation.MAX_PACKAGE_BYTES + 1))
+    }
+
+    @Test
+    fun verifiesOptionalSha256Digest() {
+        val digest = "a".repeat(64)
+        assertTrue(AppUpdateValidation.matchesExpectedSha256(digest, null))
+        assertTrue(AppUpdateValidation.matchesExpectedSha256(digest, "   "))
+        assertTrue(AppUpdateValidation.matchesExpectedSha256(digest, "A".repeat(64)))
+        assertFalse(AppUpdateValidation.matchesExpectedSha256(digest, "b".repeat(64)))
+        assertFalse(AppUpdateValidation.matchesExpectedSha256(digest, "short"))
+    }
+
+    @Test
+    fun matchesSignerCaseInsensitivelyAndRejectsForeignSigner() {
+        val mine = listOf("AABBCCDD")
+        assertTrue(AppUpdateValidation.matchesAnySigner(listOf("aabbccdd"), mine))
+        assertFalse(AppUpdateValidation.matchesAnySigner(listOf("11223344"), mine))
+        assertFalse(AppUpdateValidation.matchesAnySigner(listOf("aabbccdd"), emptyList()))
+    }
+
+    @Test
+    fun parsesAndValidatesMagiskModuleProp() {
+        val prop =
+            """
+            # comment
+            id=nekokolpa2_pvg
+            name=eSIM-Matrix Rooted
+            version=v1.4.8
+            versionCode=152
+            updateJson=https://github.com/ceozero/eSIM-Matrix/releases/latest/download/magisk_update.json
+            """.trimIndent()
+        val parsed = AppUpdateValidation.parseModuleProp(prop)
+        assertEquals("nekokolpa2_pvg", parsed["id"])
+        assertEquals("152", parsed["versionCode"])
+        assertNull(AppUpdateValidation.validateModuleProp(parsed))
+
+        assertNotNull(AppUpdateValidation.validateModuleProp(parsed + ("id" to "other_mod")))
+        assertNotNull(AppUpdateValidation.validateModuleProp(parsed + ("versionCode" to "abc")))
+    }
+
+    @Test
+    fun selectsRootModuleInstallerInOrderAndBlocksUnsafePaths() {
+        assertEquals(
+            "magisk" to "/debug_ramdisk/magisk --install-module /data/local/tmp/m.zip",
+            AppUpdateValidation.selectModuleInstallCommand(
+                magiskPath = "/debug_ramdisk/magisk",
+                ksudPath = "/data/adb/ksud",
+                apdPath = "/data/adb/apd",
+                zipPath = "/data/local/tmp/m.zip",
+            ),
+        )
+        assertEquals(
+            "kernelsu" to "/data/adb/ksud module install /data/local/tmp/m.zip",
+            AppUpdateValidation.selectModuleInstallCommand(
+                magiskPath = null,
+                ksudPath = "/data/adb/ksud",
+                apdPath = null,
+                zipPath = "/data/local/tmp/m.zip",
+            ),
+        )
+        assertEquals(
+            "apatch" to "/data/adb/apd module install /data/local/tmp/m.zip",
+            AppUpdateValidation.selectModuleInstallCommand(
+                magiskPath = null,
+                ksudPath = null,
+                apdPath = "/data/adb/apd",
+                zipPath = "/data/local/tmp/m.zip",
+            ),
+        )
+        assertNull(
+            AppUpdateValidation.selectModuleInstallCommand(
+                magiskPath = "/sbin/magisk; rm -rf /",
+                ksudPath = null,
+                apdPath = null,
+                zipPath = "/data/local/tmp/m.zip",
+            ),
+        )
+    }
+
+    @Test
+    fun buildsDetachedApkInstallScriptWithStreamedInstallAndServiceRecovery() {
+        val script =
+            AppUpdateValidation.buildDetachedApkInstallScript(
+                stagedApkPath = "/data/local/tmp/esim_matrix_update.apk",
+                scriptPath = "/data/local/tmp/esim_matrix_apply.sh",
+                packageName = "io.github.hg552.esimmatrix.privileged",
+                serviceComponent =
+                    "io.github.hg552.esimmatrix.privileged/io.github.hg552.esimmatrix.RemoteGatewayForegroundService",
+                activityComponent =
+                    "io.github.hg552.esimmatrix.privileged/io.github.hg552.esimmatrix.MainActivity",
+                relaunchActivity = true,
+            )
+        assertTrue(script.contains("pm install -r -S"))
+        assertTrue(script.contains("am start-foreground-service -n"))
+        assertTrue(script.contains("am start -n io.github.hg552.esimmatrix.privileged/io.github.hg552.esimmatrix.MainActivity"))
+        assertTrue(script.contains("rm -f /data/local/tmp/esim_matrix_apply.sh"))
+    }
+}

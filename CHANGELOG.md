@@ -2,6 +2,13 @@
 
 All notable changes to **eSIM-Matrix** (formerly eUICC-Nexus, based on upstream NekokoLPA2) are documented in this file.
 
+## [1.4.8+153] - 2026-12-30
+
+### 🚀 一键更新与 Magisk 原生模块更新 (One-Click Self-Updater & Magisk `updateJson`)
+- **Magisk / KernelSU / APatch 原生一键更新**：`module.prop` 内置 `updateJson` 指向本仓库最新 Release 的 `magisk_update.json`；CI 发版时自动产出 `magisk_update.json`、`magisk_changelog.md` 与 `privileged_update_feed.json`，免走受限的 GitHub REST API。
+- **App 内一键更新（支持 Root 免重启覆盖装）**：`UpdateService` 在 `privileged` 渠道自动读取本仓库更新源；新增原生 `AppUpdaterPlugin`（下载进度、GitHub 域名白名单、SHA-256 与同签名证书校验），支持脱离进程组的 `pm install -r -S` 免重启覆盖安装、非 Root 系统安装器回退，以及 `magisk` / `ksud` / `apd` 一键刷入模块与确认重启；通过 `template_sha256` 自动判断模板是否有变更，日常仅更 APK 时提示免重启覆盖即可。
+- **`:8787` Web 控制台一键更新与自动重连**：新增 `GET /api/v1/update`、`POST /api/v1/update/apply`、`POST /api/v1/update/reboot`；Web 控制台概览横幅与「诊断与终端」更新卡片支持实时进度展示、Root 覆盖安装重启 `:8787` 后自动重连刷新，以及 `MY_PACKAGE_REPLACED` 广播自动拉起网关服务。
+
 ## [1.4.8+152] - 2026-12-29
 
 ### 🛡️ 读卡器与状态接口超时兜底防卡死 (Reader & Status Timeout Guards)
