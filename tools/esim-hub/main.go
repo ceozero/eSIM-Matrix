@@ -1059,6 +1059,8 @@ func (s *HubServer) executeBotCommandViaREST(ctx context.Context, text, callback
 			cmd = "/use " + strings.TrimPrefix(callbackData, "use:")
 		case strings.HasPrefix(callbackData, "use_temp:"):
 			cmd = "/use_temp " + strings.TrimPrefix(callbackData, "use_temp:")
+		case strings.HasPrefix(callbackData, "reader:"):
+			cmd = "/reader " + strings.TrimPrefix(callbackData, "reader:")
 		}
 	}
 	parts := strings.Fields(cmd)
@@ -1124,6 +1126,67 @@ func (s *HubServer) executeBotCommandViaREST(ctx context.Context, text, callback
 			return ChatEntry{}, err
 		}
 		return s.appendChat("bot", "⚡ 已触发基带重搜网：\n"+string(b), defaultKB), nil
+	case "readers", "reader":
+		if verb == "reader" && arg != "" {
+			code, b, err := s.callPhoneAPI(ctx, http.MethodPost, "/api/v1/reader", map[string]any{
+				"reader": arg,
+			})
+			if err != nil {
+				return ChatEntry{}, err
+			}
+			if code >= 400 {
+				return s.appendChat("bot", fmt.Sprintf("❌ 切换读卡器失败 (HTTP %d)：\n%s", code, string(b)), defaultKB), nil
+			}
+			var res struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			}
+			_ = json.Unmarshal(b, &res)
+			label := nonEmpty(res.Name, nonEmpty(res.ID, arg))
+			return s.appendChat("bot", fmt.Sprintf("🔀 已切换读卡器 / 卡槽：%s (%s)", label, nonEmpty(res.ID, arg)), defaultKB), nil
+		}
+		code, b, err := s.callPhoneAPI(ctx, http.MethodGet, "/api/v1/readers", nil)
+		if err != nil {
+			return ChatEntry{}, err
+		}
+		if code >= 400 {
+			return s.appendChat("bot", fmt.Sprintf("❌ 读取读卡器列表失败 (HTTP %d)：\n%s", code, string(b)), defaultKB), nil
+		}
+		var payload struct {
+			Readers []struct {
+				ID       string `json:"id"`
+				Name     string `json:"name"`
+				Selected bool   `json:"selected"`
+			} `json:"readers"`
+		}
+		if err := json.Unmarshal(b, &payload); err != nil {
+			return s.appendChat("bot", "🔀 可用读卡器：\n"+string(b), defaultKB), nil
+		}
+		var sb strings.Builder
+		sb.WriteString("🔀 可用物理卡槽 / eUICC 读卡器列表：")
+		var kb [][]BotButton
+		if len(payload.Readers) == 0 {
+			sb.WriteString("\n⚠️ 当前未检测到可用读卡器。")
+		} else {
+			for i, r := range payload.Readers {
+				icon := "⚪"
+				if r.Selected {
+					icon = "🟢 [当前选中]"
+				}
+				sb.WriteString(fmt.Sprintf("\n[%d] %s %s (%s)", i+1, icon, nonEmpty(r.Name, r.ID), r.ID))
+				if !r.Selected {
+					kb = append(kb, []BotButton{{
+						Text:         fmt.Sprintf("🔀 切换至 [%d] %s", i+1, nonEmpty(r.Name, r.ID)),
+						CallbackData: "reader:" + r.ID,
+					}})
+				}
+			}
+		}
+		kb = append(kb, []BotButton{
+			{Text: "📋 卡内列表", CallbackData: "cmd:list"},
+			{Text: "🔄 刷新读卡器", CallbackData: "cmd:readers"},
+		})
+		return s.appendChat("bot", sb.String(), kb), nil
 	case "location_stop":
 		_, b, err := s.callPhoneAPI(ctx, http.MethodDelete, "/api/v1/location", nil)
 		if err != nil {
@@ -2280,7 +2343,8 @@ func printCLIHelp() {
   esim-hub.exe default                      将当前激活卡设为默认主卡
   esim-hub.exe kick                         快速刷新基带重搜网
   esim-hub.exe keepalive                    查看和管理定时自动切卡保号规则
-  esim-hub.exe readers                      查看或切换物理卡槽/读卡器 (SIM 1 / SIM 2)
+  esim-hub.exe readers                      查看可用物理卡槽 / 读卡器 (TM Slot 1 / TM Slot 2 / SIM)
+  esim-hub.exe reader <序号或名称>           切换目标读卡器 / 卡槽 (如 "TM Slot 2" 或 2)
   esim-hub.exe location <纬度> <经度> [备注]  注入虚拟定位 (Shizuku / 开发者模式)
   esim-hub.exe location_stop                停止虚拟定位，恢复真实 GPS
   esim-hub.exe proxy                        查看或切换 FlClash / Mihomo 代理节点

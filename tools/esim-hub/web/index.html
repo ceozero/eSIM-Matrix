@@ -166,13 +166,13 @@
 
   /* Press feedback: the same interactive spring iOS uses while a finger is
      down, so the control tracks the pointer instead of easing behind it. */
-  button:not(:disabled), .btn, .nav-item, .list-item, .dropzone, .summary, .device-card {
+  button:not(:disabled), .btn, .nav-item, .list-item, .dropzone, .summary, .device-card, .pill-btn {
     transition:
       background .12s ease, border-color .12s ease, color .12s ease,
       transform var(--spring-interactive-ms) var(--spring-interactive),
       box-shadow var(--spring-interactive-ms) var(--spring-interactive);
   }
-  button:not(:disabled):active, .btn:active, .nav-item:active {
+  button:not(:disabled):active, .btn:active, .nav-item:active, .pill-btn:active {
     transform: scale(0.96);
   }
   .summary:active, .device-card:active { transform: scale(0.995); }
@@ -206,7 +206,7 @@
     .page.active > *, .list-item, .otp-code.flash, .dot.ok.live {
       animation: none !important;
     }
-    button:not(:disabled):active, .btn:active, .nav-item:active,
+    button:not(:disabled):active, .btn:active, .nav-item:active, .pill-btn:active,
     .summary:active, .device-card:active { transform: none; }
     * { transition-duration: 1ms !important; }
   }
@@ -282,6 +282,36 @@
   button.success { color: var(--success); border-color: #bbf7d0; background: var(--success-soft); }
   button.sm { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
   button:disabled { opacity: .5; cursor: not-allowed; }
+
+  .pill-group { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .pill-btn {
+    padding: 5px 12px; font-size: 12px; border-radius: 99px; font-weight: 600;
+    border: 1px solid var(--border-strong); background: var(--surface); color: var(--fg-soft);
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+  }
+  .pill-btn:hover:not(:disabled) { border-color: var(--accent-border); color: var(--accent); background: var(--accent-soft); }
+  .pill-btn.active {
+    background: var(--accent-soft); border-color: var(--accent); color: var(--accent);
+    opacity: 1; cursor: default;
+  }
+  .pill-btn.no-sim { opacity: .78; }
+  .reader-warn {
+    margin-top: 8px; padding: 8px 11px; border-radius: 8px; font-size: 12px;
+    background: var(--warning-soft); border: 1px solid #fde68a; color: #92400e;
+  }
+  body.dark .reader-warn { border-color: #4a3a12; color: #fbbf24; }
+  .reader-modal-btn {
+    width: 100%; justify-content: space-between; text-align: left;
+    padding: 10px 12px; border-radius: 10px;
+  }
+  .reader-modal-btn.primary .badge.on {
+    background: rgba(255, 255, 255, 0.22);
+    color: #fff;
+  }
+  .reader-modal-main { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
+  .reader-modal-name { font-size: 13px; font-weight: 650; }
+  .reader-modal-id { font-size: 11px; opacity: .75; word-break: break-all; }
+  .hide { display: none !important; }
 
   input, select, textarea {
     width: 100%; font-family: inherit; font-size: 13px;
@@ -436,7 +466,7 @@
     </div>
     <div class="foot-meta">
       <span id="footDeviceCount">0 个设备</span>
-      <span id="footVersion">v1.4.7</span>
+      <span id="footVersion">v1.4.9+156</span>
     </div>
     <div class="foot-actions">
       <button class="sm ghost" onclick="refreshAll()">刷新全部</button>
@@ -543,6 +573,15 @@
           </div>
         </div>
 
+        <div id="ovReaderBar" class="panel hide" style="margin-top:10px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+            <div class="panel-title" style="margin:0;">读卡器 / 卡槽一键切换</div>
+            <span id="ovReaderHint" style="font-size:11.5px;color:var(--muted);"></span>
+          </div>
+          <div id="ovReaderPills" class="pill-group"></div>
+          <div id="ovReaderWarning" class="reader-warn hide"></div>
+        </div>
+
         <div class="actions">
           <button class="sm" onclick="setCurrentAsDefault()">设为默认主卡</button>
           <button class="sm" onclick="openReaderModal()">切换读卡器</button>
@@ -634,6 +673,21 @@
           <div id="sessionBannerBar" style="height:100%;width:0%;background:var(--accent);transition:width .5s linear;"></div>
         </div>
       </div>
+    </div>
+
+    <div id="readerBarCard" class="card hide" style="padding:13px 16px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div class="card-title" style="font-size:13.5px;">读卡器 / 卡槽切换</div>
+          <div id="esimReaderPills" class="pill-group"></div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span id="readerBarMeta" style="font-size:12px;color:var(--muted);"></span>
+          <button class="sm" id="btnRefreshReaders" onclick="refreshReaders()">刷新卡槽</button>
+          <button class="sm ghost" onclick="openReaderModal()">详情</button>
+        </div>
+      </div>
+      <div id="esimReaderWarning" class="reader-warn hide"></div>
     </div>
 
     <div class="card">
@@ -862,6 +916,11 @@
 <script>
 let hubState = null;
 let currentDataGuardEnabled = true;
+let lastReaders = [];
+let lastSelectedReaderId = '';
+let lastReaderWarning = '';
+let readerSwitchInFlight = false;
+let readerSilentFetchInFlight = false;
 
 /* ---------- 基础 ---------- */
 function showToast(msg) {
@@ -1038,9 +1097,206 @@ function markPhoneOffline(reason) {
   document.getElementById('sumCarrier').textContent = '离线';
   document.getElementById('footDeviceCount').textContent = '0 个设备';
   document.getElementById('profilesMeta').textContent = '—';
+  lastReaders = [];
+  lastSelectedReaderId = '';
+  lastReaderWarning = '';
+  renderReaderControls([], '', '');
   const banner = document.getElementById('sessionBanner');
   if (banner) banner.style.display = 'none';
   window._sessionDeadline = 0;
+}
+
+function formatReaderName(readerOrId) {
+  if (!readerOrId) return '—';
+  const raw = typeof readerOrId === 'string'
+    ? readerOrId
+    : (readerOrId.name || readerOrId.id || '');
+  if (!raw) return '—';
+  let label = String(raw).replace(/\|telephony:[^|]+$/i, '');
+  label = label.replace(/\|No SIM Card/i, '（无卡）');
+  return label.trim() || String(raw);
+}
+
+function readerHasNoSim(readerOrId) {
+  const raw = typeof readerOrId === 'string'
+    ? readerOrId
+    : ((readerOrId && (readerOrId.name || readerOrId.id)) || '');
+  return /\|No SIM Card/i.test(String(raw));
+}
+
+function normalizeReaderItem(r, idx) {
+  if (typeof r === 'string') {
+    return { id: r, name: formatReaderName(r), rawName: r, selected: false };
+  }
+  const id = (r && (r.id || r.name)) || ('reader_' + idx);
+  return {
+    id: String(id),
+    name: formatReaderName(r),
+    rawName: String((r && (r.name || r.id)) || id),
+    selected: Boolean(r && r.selected)
+  };
+}
+
+function isReaderSelected(item, fallbackSelectedId) {
+  if (!item) return false;
+  if (item.selected) return true;
+  if (!fallbackSelectedId) return false;
+  return String(item.id).toLowerCase() === String(fallbackSelectedId).toLowerCase();
+}
+
+function renderReaderControls(readers, selectedId, warning) {
+  const items = Array.isArray(readers) ? readers.map(normalizeReaderItem) : [];
+  const hasExplicitSelected = items.some(r => r.selected);
+  const resolvedSelectedId = selectedId || (items.find(r => r.selected) || {}).id || '';
+  const ovBar = document.getElementById('ovReaderBar');
+  const ovPills = document.getElementById('ovReaderPills');
+  const ovHint = document.getElementById('ovReaderHint');
+  const ovWarn = document.getElementById('ovReaderWarning');
+  const esimCard = document.getElementById('readerBarCard');
+  const esimPills = document.getElementById('esimReaderPills');
+  const esimMeta = document.getElementById('readerBarMeta');
+  const esimWarn = document.getElementById('esimReaderWarning');
+
+  const buildPills = (container, showSwapIcon) => {
+    if (!container) return;
+    container.innerHTML = '';
+    if (!items.length) {
+      const span = document.createElement('span');
+      span.style.fontSize = '12px';
+      span.style.color = 'var(--muted)';
+      span.textContent = resolvedSelectedId
+        ? ('当前：' + formatReaderName(resolvedSelectedId) + '（点「刷新卡槽」重新扫描）')
+        : '暂未扫描到可用卡槽';
+      container.appendChild(span);
+      return;
+    }
+    items.forEach(item => {
+      const active = hasExplicitSelected ? item.selected : isReaderSelected(item, resolvedSelectedId);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pill-btn' + (active ? ' active' : '') + (readerHasNoSim(item.rawName) ? ' no-sim' : '');
+      btn.disabled = active || readerSwitchInFlight;
+      btn.title = item.id;
+      btn.textContent = (active ? '● ' : (showSwapIcon ? '⇄ ' : '○ ')) + item.name;
+      if (!active) {
+        btn.onclick = () => switchReader(item.id, item.name);
+      }
+      container.appendChild(btn);
+    });
+  };
+
+  const shouldShow = items.length > 0 || Boolean(resolvedSelectedId) || Boolean(warning);
+  if (ovBar) {
+    ovBar.classList.toggle('hide', !shouldShow);
+    if (shouldShow) {
+      buildPills(ovPills, false);
+      if (ovHint) {
+        ovHint.textContent = items.length > 1
+          ? ('检测到 ' + items.length + ' 个卡槽，点击即切')
+          : (items.length === 1 ? '单卡槽 / 读卡器' : '');
+      }
+    }
+  }
+  if (esimCard) {
+    esimCard.classList.toggle('hide', !shouldShow);
+    if (shouldShow) {
+      buildPills(esimPills, true);
+      if (esimMeta) {
+        esimMeta.textContent = items.length > 1
+          ? (items.length + ' 个可用')
+          : (resolvedSelectedId ? formatReaderName(resolvedSelectedId) : '');
+      }
+    }
+  }
+  [ovWarn, esimWarn].forEach(el => {
+    if (!el) return;
+    if (warning) {
+      el.textContent = '⚠ ' + warning;
+      el.classList.remove('hide');
+    } else {
+      el.textContent = '';
+      el.classList.add('hide');
+    }
+  });
+}
+
+async function fetchReadersSilent() {
+  if (readerSilentFetchInFlight) return;
+  readerSilentFetchInFlight = true;
+  try {
+    const res = await fetch('/api/phone/readers');
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    if (Array.isArray(data.readers) && data.readers.length) {
+      lastReaders = data.readers;
+      if (data.selectedReader) lastSelectedReaderId = data.selectedReader;
+      renderReaderControls(lastReaders, lastSelectedReaderId, lastReaderWarning);
+    }
+  } catch (_) {
+  } finally {
+    readerSilentFetchInFlight = false;
+  }
+}
+
+async function refreshReaders() {
+  const btn = document.getElementById('btnRefreshReaders');
+  if (btn) btn.disabled = true;
+  showToast('正在扫描手机卡槽 / 读卡器…');
+  try {
+    const res = await fetch('/api/phone/readers');
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast('扫描读卡器失败：' + explainGatewayError(data.error, data.detail || data.message));
+      return;
+    }
+    const readers = Array.isArray(data.readers) ? data.readers : [];
+    lastReaders = readers;
+    const selectedFromList = (readers.find(r => r && r.selected) || {}).id || '';
+    lastSelectedReaderId = data.selectedReader || selectedFromList || lastSelectedReaderId;
+    renderReaderControls(lastReaders, lastSelectedReaderId, lastReaderWarning);
+    showToast(readers.length ? ('已发现 ' + readers.length + ' 个读卡器 / 卡槽') : '手机端未返回可用读卡器');
+  } catch (e) {
+    showToast('扫描读卡器异常：' + e);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function switchReader(id, displayName) {
+  if (!id || readerSwitchInFlight) return;
+  const label = displayName || formatReaderName(id);
+  readerSwitchInFlight = true;
+  renderReaderControls(lastReaders, lastSelectedReaderId, lastReaderWarning);
+  showToast('正在切换至 ' + label + '…');
+  try {
+    const sw = await fetch('/api/phone/reader', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({reader: id})
+    });
+    const data = await sw.json().catch(() => ({}));
+    if (!sw.ok) {
+      showToast('切换读卡器失败：' + explainGatewayError(data.error, data.detail || data.message));
+      return false;
+    }
+    const nextId = data.id || id;
+    const nextName = formatReaderName(data.name ? data : nextId);
+    lastSelectedReaderId = nextId;
+    if (Array.isArray(lastReaders) && lastReaders.length) {
+      lastReaders = lastReaders.map(r => Object.assign({}, r, {
+        selected: String(r.id || '').toLowerCase() === String(nextId).toLowerCase()
+      }));
+    }
+    showToast('已切换至 ' + nextName);
+    await loadPhoneDashboard();
+    return true;
+  } catch (e) {
+    showToast('切换读卡器异常：' + e);
+    return false;
+  } finally {
+    readerSwitchInFlight = false;
+    renderReaderControls(lastReaders, lastSelectedReaderId, lastReaderWarning);
+  }
 }
 
 function renderPhoneDashboard(d) {
@@ -1048,6 +1304,18 @@ function renderPhoneDashboard(d) {
   const st = d.status || d;
   const profiles = d.profiles || st.profiles || [];
   const active = profiles.filter(p => p.enabled);
+  const hasReadersField = Array.isArray(d.readers);
+  const incomingReaders = hasReadersField ? d.readers : [];
+  const readerWarning = d.readerWarning || st.readerWarning || '';
+  if (incomingReaders.length > 0) {
+    lastReaders = incomingReaders;
+  } else if (hasReadersField && !readerWarning) {
+    lastReaders = [];
+  }
+  const selectedFromReaders = (lastReaders.find(r => r && r.selected) || {}).id || '';
+  lastSelectedReaderId = st.selectedReader || selectedFromReaders || lastSelectedReaderId;
+  lastReaderWarning = readerWarning;
+  const activeReaderLabel = lastSelectedReaderId ? formatReaderName(lastSelectedReaderId) : '默认读卡器';
 
   document.getElementById('sumDevices').textContent = '1';
   document.getElementById('sumActive').textContent = String(active.length);
@@ -1055,8 +1323,8 @@ function renderPhoneDashboard(d) {
 
   document.getElementById('devDot').className = 'dot ok live';
   document.getElementById('devState').textContent = '已检测';
-  document.getElementById('devBgDot').className = 'dot ok live';
-  document.getElementById('devBgText').textContent = '运行正常 · ' + (st.selectedReader || '默认读卡器');
+  document.getElementById('devBgDot').className = 'dot ' + (readerWarning ? 'warn' : 'ok live');
+  document.getElementById('devBgText').textContent = (readerWarning ? '降级运行 · ' : '运行正常 · ') + activeReaderLabel;
   document.getElementById('devName').textContent = st.card && st.card.eid ? 'eSIM 备用机' : '备用机';
   document.getElementById('devLine').textContent =
     (st.defaultProfile || '未设主卡') + ' · EID …' + String((st.card && st.card.eid) || '').slice(-6);
@@ -1072,8 +1340,15 @@ function renderPhoneDashboard(d) {
     (dev.charging ? ' · 充电中' : '') +
     (dev.temperatureCelsius != null ? ' · ' + dev.temperatureCelsius.toFixed(1) + '°C' : '');
 
-  document.getElementById('devReader').textContent =
-    (st.selectedReader || '—') + ' / ' + (st.defaultProfile || '未设');
+  const devReaderEl = document.getElementById('devReader');
+  devReaderEl.textContent =
+    (lastSelectedReaderId ? formatReaderName(lastSelectedReaderId) : '—') + ' / ' + (st.defaultProfile || '未设');
+  devReaderEl.title = lastSelectedReaderId || '';
+
+  renderReaderControls(lastReaders, lastSelectedReaderId, readerWarning);
+  if (!hasReadersField && !lastReaders.length) {
+    fetchReadersSilent();
+  }
 
   const guard = st.dataGuard || {};
   currentDataGuardEnabled = guard.enabled !== false;
@@ -1251,6 +1526,11 @@ function explainGatewayError(code, detail) {
     profile_not_found: '找不到这张卡，请点「重新读卡」刷新',
     no_profiles: '卡内没有可用的 eSIM 配置',
     reader_not_selected: '还没有选择读卡器，请先切换读卡器',
+    reader_not_found: '找不到指定的读卡器或卡槽，请刷新卡槽列表后重试',
+    selected_reader_unavailable: '目标读卡器当前不可用，请检查卡槽或读卡器连接',
+    reader_timeout: '手机扫描读卡器超时，请稍后重试（若持续卡顿可重启手机 App）',
+    phone_unreachable: '手机网关暂不可达，请检查局域网或重新建立 ADB 桥接',
+    unauthorized: '手机网关鉴权失败，请检查设置中的 API Token',
     gateway_stopped: '手机网关未运行，请在手机上打开 App',
     activation_code_required: '缺少激活码',
     request_timeout: '手机网关响应超时',
@@ -1350,41 +1630,95 @@ async function deletePhoneProfile(slotNum, alias) {
 }
 
 async function openReaderModal() {
-  const res = await fetch('/api/phone/readers');
-  const data = await res.json().catch(() => ({}));
-  const readers = data.readers || [];
-  const selected = data.selectedReader || '';
   const mask = document.createElement('div');
   mask.className = 'modal-mask';
   mask.innerHTML =
     '<div class="modal">' +
-      '<div class="card-title" style="margin-bottom:12px;">选择读卡器</div>' +
-      '<div id="readerModalList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;"></div>' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;">' +
+        '<div class="card-title">选择读卡器 / 卡槽</div>' +
+        '<button class="sm" id="readerModalRefresh">重新扫描</button>' +
+      '</div>' +
+      '<div id="readerModalList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">' +
+        '<div class="empty">正在扫描手机读卡器…</div>' +
+      '</div>' +
       '<div class="actions" style="justify-content:flex-end;margin:0;"><button id="readerModalClose">关闭</button></div>' +
     '</div>';
   document.body.appendChild(mask);
-  mask.querySelector('#readerModalClose').onclick = () => dismissModal(mask);
+
+  const onKey = e => {
+    if (e.key === 'Escape') close();
+  };
+  const close = () => {
+    document.removeEventListener('keydown', onKey);
+    dismissModal(mask);
+  };
+  document.addEventListener('keydown', onKey);
+  mask.onclick = e => { if (e.target === mask) close(); };
+  mask.querySelector('#readerModalClose').onclick = close;
+
   const list = mask.querySelector('#readerModalList');
-  if (!readers.length) list.innerHTML = '<div class="empty">没有可用读卡器</div>';
-  readers.forEach(r => {
-    const id = r.id || r.name || String(r);
-    const b = document.createElement('button');
-    b.className = id === selected ? 'primary' : '';
-    b.style.justifyContent = 'flex-start';
-    b.textContent = (id === selected ? '● ' : '○ ') + (r.name || id) + '（' + id + '）';
-    b.onclick = async () => {
-      dismissModal(mask);
-      showToast('正在切换读卡器…');
-      const sw = await fetch('/api/phone/reader', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({reader: id})
+  const refreshBtn = mask.querySelector('#readerModalRefresh');
+
+  async function populate() {
+    refreshBtn.disabled = true;
+    list.innerHTML = '<div class="empty">正在扫描手机读卡器…</div>';
+    try {
+      const res = await fetch('/api/phone/readers');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = explainGatewayError(data.error || ('HTTP ' + res.status), data.detail || data.message);
+        list.innerHTML = '<div class="reader-warn" style="margin:0;">读取读卡器失败：' + escapeHtml(msg) + '</div>';
+        return;
+      }
+      const rawReaders = Array.isArray(data.readers) ? data.readers : [];
+      const items = rawReaders.map(normalizeReaderItem);
+      const selectedFallback = data.selectedReader || lastSelectedReaderId || '';
+      const hasExplicitSelected = items.some(r => r.selected);
+
+      if (rawReaders.length) {
+        lastReaders = rawReaders;
+        const selectedItem = items.find(r => hasExplicitSelected ? r.selected : isReaderSelected(r, selectedFallback));
+        if (selectedItem) lastSelectedReaderId = selectedItem.id;
+        renderReaderControls(lastReaders, lastSelectedReaderId, lastReaderWarning);
+      }
+
+      list.innerHTML = '';
+      if (!items.length) {
+        list.innerHTML = '<div class="empty">手机端未检测到可用读卡器（若使用 TM Slot，请确认手机为特权版并开启 TMAPI）</div>';
+        return;
+      }
+      items.forEach(item => {
+        const active = hasExplicitSelected ? item.selected : isReaderSelected(item, selectedFallback);
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'reader-modal-btn' + (active ? ' primary' : '');
+        b.innerHTML =
+          '<span class="reader-modal-main">' +
+            '<span class="reader-modal-name">' + (active ? '● ' : '○ ') + escapeHtml(item.name) + '</span>' +
+            '<span class="reader-modal-id mono">' + escapeHtml(item.id) + '</span>' +
+          '</span>' +
+          '<span class="badge ' + (active ? 'on' : 'off') + '" style="flex:0 0 auto;">' +
+            (active ? '当前选中' : '切换') +
+          '</span>';
+        b.onclick = async () => {
+          if (active) {
+            close();
+            return;
+          }
+          close();
+          await switchReader(item.id, item.name);
+        };
+        list.appendChild(b);
       });
-      if (sw.ok) showToast('已切换读卡器：' + id);
-      await loadPhoneDashboard();
-    };
-    list.appendChild(b);
-  });
+    } catch (e) {
+      list.innerHTML = '<div class="reader-warn" style="margin:0;">读取读卡器异常：' + escapeHtml(String(e)) + '</div>';
+    } finally {
+      refreshBtn.disabled = false;
+    }
+  }
+
+  refreshBtn.onclick = populate;
+  await populate();
 }
 
 async function toggleDataGuard() {

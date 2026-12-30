@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -77,4 +79,121 @@ func TestParseLPACode(t *testing.T) {
 	if !p.Valid || p.SMDPAddress != "rsp.truphone.com" || p.MatchingID != "QRF-SPEEDTEST" {
 		t.Fatalf("unexpected parsed LPA: %+v", p)
 	}
+}
+
+func TestReaderSwitchingProxyAndBotRESTFallback(t *testing.T) {
+	var mu sync.Mutex
+	selectedID := "TM Slot 1|telephony:0:0"
+
+	mockPhone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		cur := selectedID
+		mu.Unlock()
+
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/readers":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"readers": []map[string]any{
+					{"id": "TM Slot 1|telephony:0:0", "name": "TM Slot 1", "selected": cur == "TM Slot 1|telephony:0:0"},
+					{"id": "TM Slot 2|telephony:1:0", "name": "TM Slot 2", "selected": cur == "TM Slot 2|telephony:1:0"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/reader":
+			var body struct {
+				Reader string `json:"reader"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Reader != "TM Slot 1|telephony:0:0" && body.Reader != "TM Slot 2|telephony:1:0" {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "reader_not_found"})
+				return
+			}
+			mu.Lock()
+			selectedID = body.Reader
+			mu.Unlock()
+			name := "TM Slot 1"
+			if strings.Contains(body.Reader, "Slot 2") {
+				name = "TM Slot 2"
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"state": "reader_selected",
+				"id":    body.Reader,
+				"name":  name,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/bot":
+			// Simulate older APK without /api/v1/bot to exercise executeBotCommandViaREST.
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		default:
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		}
+	}))
+	defer mockPhone.Close()
+
+	hub := NewHubServer(filepath.Join(t.TempDir(), "state.json"))
+	hub.config.PhoneGatewayURL = mockPhone.URL
+	hub.config.AutoCopyOTP = false
+	hub.config.DesktopNotify = false
+	handler := hub.routes()
+
+	// 1. Proxy GET /api/phone/readers returns both TM slots
+	req := httptest.NewRequest(http.MethodGet, "/api/phone/readers", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/phone/readers status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "TM Slot 1") || !strings.Contains(rec.Body.String(), "TM Slot 2") {
+		t.Fatalf("expected both TM slots in proxy response, got %s", rec.Body.String())
+	}
+
+	// 2. REST fallback for /readers lists TM slots with switch button for Slot 2
+	botListReq := httptest.NewRequest(http.MethodPost, "/api/local/bot", bytes.NewBufferString(`{"text":"/readers"}`))
+	botListRec := httptest.NewRecorder()
+	handler.ServeHTTP(botListRec, botListReq)
+	if botListRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/local/bot /readers status=%d", botListRec.Code)
+	}
+	var listResp struct {
+		OK    bool      `json:"ok"`
+		Mode  string    `json:"mode"`
+		Reply ChatEntry `json:"reply"`
+	}
+	if err := json.Unmarshal(botListRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal /readers response: %v", err)
+	}
+	if !listResp.OK || listResp.Mode != "rest_fallback" {
+		t.Fatalf("expected ok rest_fallback, got %+v", listResp)
+	}
+	if !strings.Contains(listResp.Reply.Text, "TM Slot 1") || !strings.Contains(listResp.Reply.Text, "TM Slot 2") {
+		t.Fatalf("expected both TM slots in bot text, got %q", listResp.Reply.Text)
+	}
+
+	// 3. REST fallback for reader: callback switches to TM Slot 2
+	botSwReq := httptest.NewRequest(http.MethodPost, "/api/local/bot", bytes.NewBufferString(`{"callbackData":"reader:TM Slot 2|telephony:1:0"}`))
+	botSwRec := httptest.NewRecorder()
+	handler.ServeHTTP(botSwRec, botSwReq)
+	if botSwRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/local/bot reader callback status=%d", botSwRec.Code)
+	}
+	mu.Lock()
+	afterSwitch := selectedID
+	mu.Unlock()
+	if afterSwitch != "TM Slot 2|telephony:1:0" {
+		t.Fatalf("expected selectedID to switch to TM Slot 2, got %q", afterSwitch)
+	}
+
+	// 4. Embedded web console contains one-click slot switcher containers and modal fixes
+	pageReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	pageRec := httptest.NewRecorder()
+	handler.ServeHTTP(pageRec, pageReq)
+	if pageRec.Code != http.StatusOK {
+		t.Fatalf("GET / status=%d", pageRec.Code)
+	}
+	html := pageRec.Body.String()
+	for _, needle := range []string{"id=\"ovReaderPills\"", "id=\"esimReaderPills\"", "id=\"readerBarCard\"", "async function switchReader(", "isReaderSelected("} {
+		if !strings.Contains(html, needle) {
+			t.Fatalf("embedded index.html missing %s", needle)
+		}
+	}
+
+	time.Sleep(300 * time.Millisecond)
 }

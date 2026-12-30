@@ -2,6 +2,16 @@
 
 All notable changes to **eSIM-Matrix** (formerly eUICC-Nexus, based on upstream NekokoLPA2) are documented in this file.
 
+## [1.4.9+156] - 2026-12-30
+
+### 🔀 eSIM-Hub 卡槽一键切换与双源 CI 自动发版 (Hub TM Slot Switcher & Multi-Platform Hub Release)
+- **eSIM-Hub 新增 `TM Slot 1 / TM Slot 2` 一键卡槽切换栏**：在「概览」与「eSIM」页直接展示手机端发现的读卡器 / 卡槽胶囊按钮（支持 TMAPI 双槽、OMAPI 及 ESTK SE0/SE1），点击即切并自动刷新运营商、EID 与 Profile 列表，同时展示手机端 `readerWarning` 降级提示与「刷新卡槽」入口。
+- **修复 Hub 读卡器弹窗与回退指令 Bug**：
+  - 修复 `openReaderModal()` 误读顶层 `selectedReader` 导致当前卡槽永远不高亮的问题（改为识别 `r.selected` 并兼容旧版返回结构）；
+  - 修复扫描接口超时（`reader_timeout`）或网关不可达时静默显示「没有可用读卡器」及切换失败无提示的问题，补充中文错误说明与弹窗内重试；
+  - 补齐 `esim-hub` REST 回退模式对 `/readers`、`/reader <目标>` 及 `reader:` 按钮回调的支持。
+- **CI 自动打包并双源发布 eSIM-Hub 二进制**：`build-privileged.yml` 新增 `tools/esim-hub` 单元测试与零 CGO 交叉编译（Windows amd64 / Linux amd64 / macOS arm64 & amd64），随 Release 同步发布至 GitHub 与 CNB。
+
 ## [1.4.9+155] - 2026-12-30
 
 ### 🌏 CNB 国内双源发版与自动回退 (CNB Primary Mirror + GitHub Fallback)

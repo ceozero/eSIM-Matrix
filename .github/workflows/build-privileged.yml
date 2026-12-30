@@ -9,6 +9,7 @@ on:
       - 'android/**'
       - 'magisk_template/**'
       - 'scripts/**'
+      - 'tools/esim-hub/**'
       - 'pubspec.yaml'
       - '.github/workflows/build-privileged.yml'
   workflow_dispatch:
@@ -44,6 +45,11 @@ jobs:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache-dependency-path: tools/esim-hub/go.sum
 
       - name: Read version
         id: meta
@@ -86,6 +92,22 @@ jobs:
             --out-dir "dist" \
             --cnb-out-dir "dist_cnb" \
             --signer-file "build/reproduced/signer.txt"
+
+      - name: Test and build eSIM-Hub binaries
+        run: |
+          set -euo pipefail
+          cd tools/esim-hub
+          go test -v ./...
+          ver="${{ steps.meta.outputs.version_clean }}"
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o "../../dist/esim-hub-${ver}-windows-amd64.exe" .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "../../dist/esim-hub-${ver}-linux-amd64" .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "../../dist/esim-hub-${ver}-darwin-arm64" .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "../../dist/esim-hub-${ver}-darwin-amd64" .
+          cp "../../dist/esim-hub-${ver}-windows-amd64.exe" \
+             "../../dist/esim-hub-${ver}-linux-amd64" \
+             "../../dist/esim-hub-${ver}-darwin-arm64" \
+             "../../dist/esim-hub-${ver}-darwin-amd64" \
+             ../../dist_cnb/
 
       - name: Run Android Kotlin relay unit tests
         run: |
