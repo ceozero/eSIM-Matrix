@@ -44,9 +44,9 @@ class TelephonyPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     // (which nulls `context`) cannot leak the receiver.
     private var receiverContext: Context? = null
 
-    // Dedicated background thread for hardware operations
-    private var backgroundHandler: android.os.Handler? = null
-    private var backgroundThread: android.os.HandlerThread? = null
+    // Isolated per-slot & metadata executors with bounded Binder timeouts so a
+    // wedged RIL APDU call on one slot can never deadlock listSlots or the other slot.
+    private var slotExecutor: TelephonySlotExecutor? = null
 
     private val simStateReceiver =
             object : BroadcastReceiver() {
@@ -76,6 +76,13 @@ class TelephonyPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         private const val TAG = "TelephonyPlugin"
         private const val CHANNEL_NAME = "ee.nekoko.telephony_plugin"
         private const val EVENT_CHANNEL_NAME = "ee.nekoko.telephony_plugin/event"
+        private const val META_TIMEOUT_MS = 6_000L
+        private const val OPEN_TIMEOUT_MS = 12_000L
+        private const val TRANSMIT_TIMEOUT_MS = 12_000L
+        private const val CLOSE_TIMEOUT_MS = 6_000L
+        private const val CLEANUP_TIMEOUT_MS = 10_000L
+        private const val CLEANUP_LOOP_BUDGET_NS = 6_000_000_000L
+        private const val TERMINAL_CAP_TIMEOUT_MS = 8_000L
 
         // Hidden APIs via reflection
         private val getUiccCardsInfo: Method? by lazy {
@@ -456,17 +463,14 @@ class TelephonyPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     private fun startBackgroundThread() {
-        if (backgroundThread == null) {
-            backgroundThread = android.os.HandlerThread("TelephonyPluginBackend")
-            backgroundThread?.start()
-            backgroundHandler = android.os.Handler(backgroundThread!!.looper)
+        if (slotExecutor == null) {
+            slotExecutor = TelephonySlotExecutor()
         }
     }
 
     private fun stopBackgroundThread() {
-        backgroundThread?.quitSafely()
-        backgroundThread = null
-        backgroundHandler = null
+        slotExecutor?.shutdown()
+        slotExecutor = null
     }
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
@@ -492,64 +496,103 @@ class TelephonyPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                                 TelephonyManager)
     }
 
-    override fun onMethodCall(call: MethodCall, result: Result) {
-        backgroundHandler?.post {
-            try {
-                when (call.method) {
-                    "hasPrivilegedPermission" -> handleHasPrivilegedPermission(result)
-                    "listSlots" -> handleListSlots(result)
-                    "openChannel" -> handleOpenChannel(call, result)
-                    "closeChannel" -> handleCloseChannel(call, result)
-                    "cleanupAllChannels" -> handleCleanupAllChannels(call, result)
-                    "transmit" -> handleTransmit(call, result)
-                    "sendTerminalCapabilities" -> handleSendTerminalCapabilities(call, result)
-                    else -> runOnUiThread { result.notImplemented() }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Error in background method: ${call.method}", e)
-                runOnUiThread { result.error("ERROR", e.message, e.stackTraceToString()) }
+    private fun finishWithError(result: Result, defaultCode: String, error: Throwable) {
+        val root = error.rootCause()
+        if (root is TelephonySlotTimeoutException) {
+            Log.e(TAG, "Telephony Binder timeout: ${root.message}")
+            runOnUiThread { result.error("TIMEOUT", root.message, null) }
+        } else {
+            runOnUiThread {
+                result.error(defaultCode, root.readableMessage(), root.stackTraceToString())
             }
         }
-                ?: run { result.error("ERROR", "Background thread not available", null) }
     }
 
-    private fun handleHasPrivilegedPermission(result: Result) {
-        val tm =
-                telephonyManager
-                        ?: return runOnUiThread {
-                            result.error("NOT_AVAILABLE", "TelephonyManager not available", null)
+    override fun onMethodCall(call: MethodCall, result: Result) {
+        val exec =
+                slotExecutor
+                        ?: run {
+                            result.error("ERROR", "Background executor not available", null)
+                            return
                         }
-        val hasPermission =
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        // For Android O+, check if we have carrier privileges (which implies we can
-                        // do TS 43 operations)
-                        // or if we have MODIFY_PHONE_STATE.
-                        // However, MODIFY_PHONE_STATE is system-only.
-                        // The user specifically asked to check
-                        // "android.permission.MODIFY_PHONE_STATE".
-                        context?.checkSelfPermission("android.permission.MODIFY_PHONE_STATE") ==
-                                android.content.pm.PackageManager.PERMISSION_GRANTED
-                    } else {
-                        context?.checkSelfPermission("android.permission.MODIFY_PHONE_STATE") ==
-                                android.content.pm.PackageManager.PERMISSION_GRANTED
-                    }
-                } catch (e: Exception) {
-                    false
-                }
-        runOnUiThread { result.success(hasPermission) }
+        val slotIndex = call.argument<Int>("slotIndex") ?: 0
+        when (call.method) {
+            "hasPrivilegedPermission" ->
+                    exec.runMetadata(
+                            timeoutMs = META_TIMEOUT_MS,
+                            action = { computeHasPrivilegedPermission() },
+                            onSuccess = { v -> runOnUiThread { result.success(v) } },
+                            onError = { e -> finishWithError(result, "NOT_AVAILABLE", e) },
+                    )
+            "listSlots" ->
+                    exec.runMetadata(
+                            timeoutMs = META_TIMEOUT_MS,
+                            action = { computeListSlots() },
+                            onSuccess = { v -> runOnUiThread { result.success(v) } },
+                            onError = { e -> finishWithError(result, "NOT_AVAILABLE", e) },
+                    )
+            "openChannel" ->
+                    exec.runOnSlot(
+                            slotIndex = slotIndex,
+                            timeoutMs = OPEN_TIMEOUT_MS,
+                            action = { performOpenChannel(call) },
+                            onSuccess = { v -> runOnUiThread { result.success(v) } },
+                            onError = { e -> finishWithError(result, "OPEN_FAILED", e) },
+                    )
+            "closeChannel" ->
+                    exec.runOnSlot(
+                            slotIndex = slotIndex,
+                            timeoutMs = CLOSE_TIMEOUT_MS,
+                            action = { performCloseChannel(call) },
+                            onSuccess = { v -> runOnUiThread { result.success(v) } },
+                            onError = { e -> finishWithError(result, "CLOSE_FAILED", e) },
+                    )
+            "cleanupAllChannels" ->
+                    exec.runOnSlot(
+                            slotIndex = slotIndex,
+                            timeoutMs = CLEANUP_TIMEOUT_MS,
+                            action = { performCleanupAllChannels(call) },
+                            onSuccess = { v -> runOnUiThread { result.success(v) } },
+                            onError = { e -> finishWithError(result, "CLEANUP_FAILED", e) },
+                    )
+            "transmit" ->
+                    exec.runOnSlot(
+                            slotIndex = slotIndex,
+                            timeoutMs = TRANSMIT_TIMEOUT_MS,
+                            action = { performTransmit(call) },
+                            onSuccess = { v -> runOnUiThread { result.success(v) } },
+                            onError = { e -> finishWithError(result, "TRANSMIT_FAILED", e) },
+                    )
+            "sendTerminalCapabilities" ->
+                    exec.runOnSlot(
+                            slotIndex = slotIndex,
+                            timeoutMs = TERMINAL_CAP_TIMEOUT_MS,
+                            action = { performSendTerminalCapabilities(call) },
+                            onSuccess = { v -> runOnUiThread { result.success(v) } },
+                            onError = { e -> finishWithError(result, "ERROR", e) },
+                    )
+            else -> runOnUiThread { result.notImplemented() }
+        }
+    }
+
+    private fun computeHasPrivilegedPermission(): Boolean {
+        if (telephonyManager == null) {
+            throw IllegalStateException("TelephonyManager not available")
+        }
+        return try {
+            context?.checkSelfPermission("android.permission.MODIFY_PHONE_STATE") ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
+        } catch (e: Exception) {
+            false
+        }
     }
 
     private fun runOnUiThread(action: () -> Unit) {
         android.os.Handler(android.os.Looper.getMainLooper()).post(action)
     }
 
-    private fun handleListSlots(result: Result) {
-        val tm =
-                telephonyManager
-                        ?: return runOnUiThread {
-                            result.error("NOT_AVAILABLE", "TelephonyManager not available", null)
-                        }
+    private fun computeListSlots(): List<Map<String, Any>> {
+        val tm = telephonyManager ?: throw IllegalStateException("TelephonyManager not available")
 
         val slots = mutableListOf<Map<String, Any>>()
 
@@ -700,15 +743,11 @@ class TelephonyPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
             }
         }
 
-        runOnUiThread { result.success(slots) }
+        return slots
     }
 
-    private fun handleOpenChannel(call: MethodCall, result: Result) {
-        val tm =
-                telephonyManager
-                        ?: return runOnUiThread {
-                            result.error("NOT_AVAILABLE", "TelephonyManager not available", null)
-                        }
+    private fun performOpenChannel(call: MethodCall): Map<String, Any?> {
+        val tm = telephonyManager ?: throw IllegalStateException("TelephonyManager not available")
         val slotIndex = call.argument<Int>("slotIndex") ?: 0
         val portIndex = call.argument<Int>("portIndex") ?: 0
         val aid = call.argument<String>("aid") ?: ""
@@ -734,167 +773,126 @@ class TelephonyPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
             Log.w(TAG, "Failed to send Terminal Capabilities on BASIC channel: ${e.message}")
         }
 
-        try {
-            val response = iccOpenLogicalChannel(tm, slotIndex, portIndex, aid, 0)
-            if (response.status == IccOpenLogicalChannelResponse.STATUS_NO_ERROR) {
-                val resultMap =
-                        mapOf(
-                                "channel" to response.channel,
-                                "selectResponse" to response.selectResponse?.toHex()
-                        )
-                runOnUiThread { result.success(resultMap) }
-            } else {
-                runOnUiThread { result.error("OPEN_FAILED", "Status: ${response.status}", null) }
-            }
-        } catch (e: Exception) {
-            val root = e.rootCause()
-            runOnUiThread { result.error("OPEN_FAILED", root.readableMessage(), root.stackTraceToString()) }
+        val response = iccOpenLogicalChannel(tm, slotIndex, portIndex, aid, 0)
+        if (response.status == IccOpenLogicalChannelResponse.STATUS_NO_ERROR) {
+            return mapOf(
+                    "channel" to response.channel,
+                    "selectResponse" to response.selectResponse?.toHex()
+            )
         }
+        throw IllegalStateException("Status: ${response.status}")
     }
 
-    private fun handleCloseChannel(call: MethodCall, result: Result) {
-        val tm =
-                telephonyManager
-                        ?: return runOnUiThread {
-                            result.error("NOT_AVAILABLE", "TelephonyManager not available", null)
-                        }
+    private fun performCloseChannel(call: MethodCall): Boolean {
+        val tm = telephonyManager ?: throw IllegalStateException("TelephonyManager not available")
         val slotIndex = call.argument<Int>("slotIndex") ?: 0
         val portIndex = call.argument<Int>("portIndex") ?: 0
         val channel = call.argument<Int>("channel") ?: -1
 
-        try {
-            iccCloseLogicalChannel(tm, slotIndex, portIndex, channel)
-            runOnUiThread { result.success(true) }
-        } catch (e: Exception) {
-            val root = e.rootCause()
-            runOnUiThread { result.error("CLOSE_FAILED", root.readableMessage(), root.stackTraceToString()) }
-        }
+        iccCloseLogicalChannel(tm, slotIndex, portIndex, channel)
+        return true
     }
 
-    private fun handleCleanupAllChannels(call: MethodCall, result: Result) {
-        val tm =
-                telephonyManager
-                        ?: return runOnUiThread {
-                            result.error("NOT_AVAILABLE", "TelephonyManager not available", null)
-                        }
+    private fun performCleanupAllChannels(call: MethodCall): Boolean {
+        val tm = telephonyManager ?: throw IllegalStateException("TelephonyManager not available")
         val slotIndex = call.argument<Int>("slotIndex") ?: 0
         val portIndex = call.argument<Int>("portIndex") ?: 0
+        val startNs = System.nanoTime()
 
-        try {
-            // Attempt to close all possible logical channels (1..19)
-            for (channel in 1..19) {
-                try {
-                    iccCloseLogicalChannel(tm, slotIndex, portIndex, channel)
-                } catch (e: Exception) {
-                    // Ignore errors for individual channels (likely not open)
-                }
+        // Attempt to close all possible logical channels (1..19), bounded by a wall-clock budget.
+        for (channel in 1..19) {
+            if (System.nanoTime() - startNs > CLEANUP_LOOP_BUDGET_NS) {
+                Log.w(
+                        TAG,
+                        "cleanupAllChannels budget exceeded on slot $slotIndex at channel $channel; stopping early"
+                )
+                break
             }
-            runOnUiThread { result.success(true) }
-        } catch (e: Exception) {
-            val root = e.rootCause()
-            runOnUiThread { result.error("CLEANUP_FAILED", root.readableMessage(), root.stackTraceToString()) }
+            try {
+                iccCloseLogicalChannel(tm, slotIndex, portIndex, channel)
+            } catch (e: Exception) {
+                // Ignore errors for individual channels (likely not open)
+            }
         }
+        return true
     }
 
-    private fun handleTransmit(call: MethodCall, result: Result) {
-        val tm =
-                telephonyManager
-                        ?: return runOnUiThread {
-                            result.error("NOT_AVAILABLE", "TelephonyManager not available", null)
-                        }
+    private fun performTransmit(call: MethodCall): String? {
+        val tm = telephonyManager ?: throw IllegalStateException("TelephonyManager not available")
         val slotIndex = call.argument<Int>("slotIndex") ?: 0
         val portIndex = call.argument<Int>("portIndex") ?: 0
         val channel = call.argument<Int>("channel") ?: -1
         val apdu = call.argument<String>("apdu") ?: ""
 
-        try {
-            val tx = hexStringToByteArray(apdu)
-            if (tx.size < 4) throw Exception("APDU too short")
+        val tx = hexStringToByteArray(apdu)
+        if (tx.size < 4) throw Exception("APDU too short")
 
-            val cla = tx[0].toUByte().toInt()
-            val ins = tx[1].toUByte().toInt()
-            val p1 = tx[2].toUByte().toInt()
-            val p2 = tx[3].toUByte().toInt()
-            var p3 = 0
-            var data: String? = null
+        val cla = tx[0].toUByte().toInt()
+        val ins = tx[1].toUByte().toInt()
+        val p1 = tx[2].toUByte().toInt()
+        val p2 = tx[3].toUByte().toInt()
+        var p3 = 0
+        var data: String? = null
 
-            if (tx.size > 4) {
-                p3 = tx[4].toUByte().toInt()
-                if (tx.size > 5) {
-                    // Case 4 APDUs carry Lc, the data, then a trailing Le. Slicing to
-                    // tx.size kept the Le byte inside the data and the RIL layer
-                    // rejected the APDU because Lc no longer matched the payload.
-                    val dataEnd = 5 + p3
-                    if (p3 > 0 && tx.size >= dataEnd) {
-                        data = tx.sliceArray(5 until dataEnd).toHex()
-                    } else {
-                        data = tx.sliceArray(5 until tx.size).toHex()
-                    }
+        if (tx.size > 4) {
+            p3 = tx[4].toUByte().toInt()
+            if (tx.size > 5) {
+                // Case 4 APDUs carry Lc, the data, then a trailing Le. Slicing to
+                // tx.size kept the Le byte inside the data and the RIL layer
+                // rejected the APDU because Lc no longer matched the payload.
+                val dataEnd = 5 + p3
+                if (p3 > 0 && tx.size >= dataEnd) {
+                    data = tx.sliceArray(5 until dataEnd).toHex()
+                } else {
+                    data = tx.sliceArray(5 until tx.size).toHex()
                 }
             }
+        }
 
-            val response =
-                    if (channel == 0) {
-                        iccTransmitApduBasicChannel(
-                                tm,
-                                slotIndex,
-                                portIndex,
-                                cla,
-                                ins,
-                                p1,
-                                p2,
-                                p3,
-                                data
-                        )
-                    } else {
-                        iccTransmitApduLogicalChannel(
-                                tm,
-                                slotIndex,
-                                portIndex,
-                                channel,
-                                cla,
-                                ins,
-                                p1,
-                                p2,
-                                p3,
-                                data
-                        )
-                    }
-
-            runOnUiThread { result.success(response) }
-        } catch (e: Exception) {
-            val root = e.rootCause()
-            runOnUiThread { result.error("TRANSMIT_FAILED", root.readableMessage(), root.stackTraceToString()) }
+        return if (channel == 0) {
+            iccTransmitApduBasicChannel(
+                    tm,
+                    slotIndex,
+                    portIndex,
+                    cla,
+                    ins,
+                    p1,
+                    p2,
+                    p3,
+                    data
+            )
+        } else {
+            iccTransmitApduLogicalChannel(
+                    tm,
+                    slotIndex,
+                    portIndex,
+                    channel,
+                    cla,
+                    ins,
+                    p1,
+                    p2,
+                    p3,
+                    data
+            )
         }
     }
 
-    private fun handleSendTerminalCapabilities(call: MethodCall, result: Result) {
-        val tm =
-                telephonyManager
-                        ?: return runOnUiThread {
-                            result.error("NOT_AVAILABLE", "TelephonyManager not available", null)
-                        }
+    private fun performSendTerminalCapabilities(call: MethodCall): String? {
+        val tm = telephonyManager ?: throw IllegalStateException("TelephonyManager not available")
         val slotIndex = call.argument<Int>("slotIndex") ?: 0
         val portIndex = call.argument<Int>("portIndex") ?: 0
 
-        try {
-            val response =
-                    iccTransmitApduBasicChannel(
-                            tm,
-                            slotIndex,
-                            portIndex,
-                            0x80,
-                            0xAA,
-                            0x00,
-                            0x00,
-                            0x0A,
-                            "A9088100820101830107"
-                    )
-            runOnUiThread { result.success(response) }
-        } catch (e: Exception) {
-            val root = e.rootCause()
-            runOnUiThread { result.error("ERROR", root.readableMessage(), root.stackTraceToString()) }
-        }
+        return iccTransmitApduBasicChannel(
+                tm,
+                slotIndex,
+                portIndex,
+                0x80,
+                0xAA,
+                0x00,
+                0x00,
+                0x0A,
+                "A9088100820101830107"
+        )
     }
 
     private fun Throwable.rootCause(): Throwable {

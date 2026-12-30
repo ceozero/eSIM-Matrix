@@ -2,6 +2,15 @@
 
 All notable changes to **eSIM-Matrix** (formerly eUICC-Nexus, based on upstream NekokoLPA2) are documented in this file.
 
+## [1.4.9+154] - 2026-12-30
+
+### 🔒 彻底根治 TMAPI 单线程 Binder 死锁与 Magisk 缓存不刷新 (Fix TMAPI Single-Thread Deadlock & Android 14 Package Cache)
+- **TMAPI 卡槽隔离 + 读写分离 + 超时自愈 (`TelephonySlotExecutor`)**：
+  - 将 `hasPrivilegedPermission` / `listSlots` 拆至独立元数据线程池（6s 超时），即使某张 SIM 卡的 APDU 在底层 RIL 丢响应，也绝不再阻塞读卡器扫描与 App 首页加载；
+  - 将 APDU 通道操作按物理卡槽 `slotIndex` 隔离（SIM1 与 SIM2 互不影响），为 `openChannel` / `transmit` / `closeChannel` / `cleanupAllChannels` 加上 6–12s 硬超时；触发超时时自动抛弃僵死的 Binder 线程并为该卡槽重建新工作线程（带熔断上限防线程泄漏），无需强杀 App 即可恢复；
+  - `TelephonyAdapter.openChannel` 遇到 `TIMEOUT` 立即快速失败，避免对同一卡死卡槽重复尝试多个 AID。
+- **修复 Android 14 Magisk 覆盖更新被 `package_cache` 忽略**：`customize.sh` 刷入模块时自动清理 `/data/system/package_cache/*/*io.github.hg552.esimmatrix*`，避免系统重启后沿用旧缓存 `versionCode` 导致新版 `/system/priv-app` APK 被跳过。
+
 ## [1.4.8+153] - 2026-12-30
 
 ### 🚀 一键更新与 Magisk 原生模块更新 (One-Click Self-Updater & Magisk `updateJson`)

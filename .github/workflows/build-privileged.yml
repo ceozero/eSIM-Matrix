@@ -55,7 +55,7 @@ jobs:
       - name: Analyze and run gateway unit tests
         run: |
           flutter pub get
-          dart analyze lib/services/remote_gateway_service.dart lib/services/remote_profile_controller.dart lib/services/sms_relay_service.dart lib/services/update_service.dart lib/services/app_updater_service.dart lib/utils/update_utils.dart lib/pages/sms_relay_page.dart
+          dart analyze lib/services/remote_gateway_service.dart lib/services/remote_profile_controller.dart lib/services/sms_relay_service.dart lib/services/update_service.dart lib/services/app_updater_service.dart lib/utils/update_utils.dart lib/pages/sms_relay_page.dart lib/adapter/telephony/telephony_adapter.dart
           flutter test test/services/remote_gateway_dashboard_test.dart test/services/remote_gateway_service_test.dart test/services/sms_relay_service_test.dart test/services/update_feed_test.dart test/services/update_feed_selection_test.dart test/services/app_updater_service_test.dart
           python3 -m unittest discover -s test/scripts -p 'test_*.py'
 
@@ -83,7 +83,7 @@ jobs:
       - name: Run Android Kotlin relay unit tests
         run: |
           cd android
-          ./gradlew :app:testPrivilegedDebugUnitTest --tests "io.github.hg552.esimmatrix.BarkPushClientTest" --tests "io.github.hg552.esimmatrix.SmsRelayEndpointValidatorTest" --tests "io.github.hg552.esimmatrix.TelegramBotClientTest" --tests "io.github.hg552.esimmatrix.AppUpdateValidationTest"
+          ./gradlew :app:testPrivilegedDebugUnitTest --tests "io.github.hg552.esimmatrix.BarkPushClientTest" --tests "io.github.hg552.esimmatrix.SmsRelayEndpointValidatorTest" --tests "io.github.hg552.esimmatrix.TelegramBotClientTest" --tests "io.github.hg552.esimmatrix.AppUpdateValidationTest" --tests "io.github.hg552.esimmatrix.TelephonySlotExecutorTest"
 
       - name: Publish directly to GitHub Release
         env:

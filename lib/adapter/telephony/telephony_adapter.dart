@@ -48,9 +48,9 @@ class TelephonyAdapter extends BaseAdapter {
       // we'll assume listSlots returns empty or we check via a specific call if available.
 
       // Better approach: Ask the channel if it's capable/privileged
-      final bool hasPermission = await _channel.invokeMethod(
-        'hasPrivilegedPermission',
-      );
+      final bool hasPermission = await _channel
+          .invokeMethod<bool>('hasPrivilegedPermission')
+          .timeout(const Duration(seconds: 6)) ?? false;
       if (!hasPermission) {
         log.info(
           'MODIFY_PHONE_STATE not granted. Disabling Telephony/TMAPI slots.',
@@ -58,7 +58,9 @@ class TelephonyAdapter extends BaseAdapter {
         return [];
       }
 
-      final List<dynamic> result = await _channel.invokeMethod('listSlots');
+      final List<dynamic> result = await _channel
+          .invokeMethod<List<dynamic>>('listSlots')
+          .timeout(const Duration(seconds: 6)) ?? const [];
       final List<Reader> readers = [];
 
       for (final slot in result) {
@@ -240,6 +242,18 @@ class TelephonyAdapter extends BaseAdapter {
                 aid,
               );
             }
+          } on PlatformException catch (e) {
+            if (e.code == 'TIMEOUT') {
+              TelephonyAdapter._log.warning(
+                "Telephony openChannel timed out on slot $_slotIndex: ${e.message}",
+              );
+              throw AppException(
+                AppErrorCode.ERROR_CHANNEL_OPEN_FAILED,
+                message: e.message ?? 'Telephony SIM slot timed out',
+                originalError: e,
+              );
+            }
+            TelephonyAdapter._log.fine("Telephony open failed for $aid: $e");
           } catch (e) {
             TelephonyAdapter._log.fine("Telephony open failed for $aid: $e");
           }

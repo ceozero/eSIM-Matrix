@@ -10,3 +10,7 @@ set_perm $MODPATH/system/etc/permissions/privapp-permissions-io.github.hg552.esi
 chcon u:object_r:system_file:s0 $MODPATH/system/etc/permissions/privapp-permissions-io.github.hg552.esimmatrix.xml
 set_perm $MODPATH/system/etc/default-permissions/default-permissions-io.github.hg552.esimmatrix.xml 0 0 0644
 chcon u:object_r:system_file:s0 $MODPATH/system/etc/default-permissions/default-permissions-io.github.hg552.esimmatrix.xml
+
+# Invalidate stale Android PackageManager cache for this package so systemless
+# /system/priv-app APK updates are always re-parsed instead of keeping an old cached versionCode.
+rm -rf /data/system/package_cache/*/*io.github.hg552.esimmatrix* 2>/dev/null || true
