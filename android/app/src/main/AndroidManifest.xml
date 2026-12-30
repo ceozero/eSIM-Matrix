@@ -116,6 +116,13 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/app_update_paths" />
         </provider>
+
+        <!-- Receives Android PackageInstaller session commit callbacks for
+             privileged silent self-updates (INSTALL_PACKAGES). -->
+        <receiver
+            android:name=".AppUpdateInstallReceiver"
+            android:enabled="true"
+            android:exported="false" />
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

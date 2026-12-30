@@ -1,11 +1,14 @@
 package io.github.hg552.esimmatrix
 
+import android.Manifest
 import android.app.Activity
+import android.app.PendingIntent
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -24,9 +27,11 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipFile
 
 /**
@@ -141,7 +146,7 @@ class AppUpdaterPlugin :
             result.error("INVALID_SHA256", "Expected SHA-256 digest is malformed", null)
             return
         }
-        if (requestedMode !in setOf("auto", "apk_root", "apk_system_installer", "magisk_module")) {
+        if (!AppUpdateValidation.isAllowedUpdateMode(requestedMode)) {
             result.error("INVALID_MODE", "Unsupported update mode: $requestedMode", null)
             return
         }
@@ -198,14 +203,28 @@ class AppUpdaterPlugin :
         targetBuild: Int,
         relaunchActivity: Boolean,
     ) {
-        val probe = probeRootEnvironment()
-        val effectiveMode =
-            when (requestedMode) {
-                "auto" -> if (probe.hasRoot) "apk_root" else "apk_system_installer"
-                else -> requestedMode
+        val privilegedInstall = canPrivilegedInstall(ctx)
+        val needsRootProbe =
+            requestedMode == "apk_root" ||
+                requestedMode == "magisk_module" ||
+                (requestedMode == "auto" && !privilegedInstall)
+        val probe =
+            if (needsRootProbe) {
+                probeRootEnvironment()
+            } else {
+                RootProbeResult(hasRoot = false)
             }
+        val effectiveMode =
+            AppUpdateValidation.selectEffectiveUpdateMode(
+                requestedMode = requestedMode,
+                canPrivilegedInstall = privilegedInstall,
+                hasRoot = probe.hasRoot,
+            )
         state = state.copy(mode = effectiveMode, updatedAtMillis = System.currentTimeMillis())
 
+        if (effectiveMode == "apk_privileged" && !privilegedInstall) {
+            throw IllegalStateException("未获取系统特权安装权限（INSTALL_PACKAGES），请先刷入最新 Magisk 模块并重启一次，或授予 Root 权限")
+        }
         if (effectiveMode == "apk_root" && !probe.hasRoot) {
             throw IllegalStateException("未获取 Root 权限，无法静默安装 APK")
         }
@@ -291,6 +310,16 @@ class AppUpdaterPlugin :
         }
 
         when (effectiveMode) {
+            "apk_privileged" -> {
+                verifyApkMatchesCurrentApp(ctx, targetFile, installedSigners)
+                state =
+                    state.copy(
+                        phase = "installing",
+                        message = "正在通过系统特权（INSTALL_PACKAGES）免重启静默安装，应用和 :8787 控制台将在数秒内自动重启…",
+                        updatedAtMillis = System.currentTimeMillis(),
+                    )
+                installApkViaPrivilegedInstaller(ctx, targetFile, relaunchActivity)
+            }
             "apk_root" -> {
                 verifyApkMatchesCurrentApp(ctx, targetFile, installedSigners)
                 state =
@@ -579,6 +608,132 @@ class AppUpdaterPlugin :
         }
     }
 
+    private fun installApkViaPrivilegedInstaller(
+        ctx: Context,
+        apkFile: File,
+        relaunchActivity: Boolean,
+    ) {
+        val installer = ctx.packageManager.packageInstaller
+        val params =
+            PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                setAppPackageName(ctx.packageName)
+                setSize(apkFile.length())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    setInstallReason(PackageManager.INSTALL_REASON_USER)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+                }
+            }
+
+        var sessionId = -1
+        var committed = false
+        val resultRef = AtomicReference<AppUpdateInstallReceiver.InstallCallbackResult?>()
+        val latch = CountDownLatch(1)
+
+        try {
+            sessionId = installer.createSession(params)
+            AppUpdateInstallReceiver.registerCallback(sessionId) { cb ->
+                resultRef.set(cb)
+                latch.countDown()
+            }
+            if (relaunchActivity) {
+                AppUpdateInstallReceiver.markPendingRelaunch(ctx)
+            } else {
+                AppUpdateInstallReceiver.clearPendingRelaunch(ctx)
+            }
+
+            installer.openSession(sessionId).use { session ->
+                session.openWrite("base.apk", 0L, apkFile.length()).use { out ->
+                    apkFile.inputStream().use { input ->
+                        input.copyTo(out, bufferSize = 64 * 1024)
+                    }
+                    session.fsync(out)
+                }
+                val callbackIntent =
+                    Intent(ctx, AppUpdateInstallReceiver::class.java).apply {
+                        action = AppUpdateInstallReceiver.ACTION_INSTALL_STATUS
+                    }
+                val piFlags =
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                    } else {
+                        PendingIntent.FLAG_UPDATE_CURRENT
+                    }
+                val pendingIntent =
+                    PendingIntent.getBroadcast(ctx, sessionId, callbackIntent, piFlags)
+                session.commit(pendingIntent.intentSender)
+                committed = true
+            }
+
+            // On silent success Android kills and replaces our process mid-wait;
+            // MY_PACKAGE_REPLACED + AppUpdateInstallReceiver bring :8787 back online.
+            val received = latch.await(45, TimeUnit.SECONDS)
+            if (!received) {
+                runCatching { installer.abandonSession(sessionId) }
+                throw IllegalStateException("系统特权静默安装超时，请重试或改用 Root 静默安装")
+            }
+            val res = resultRef.get() ?: return
+            when (res.status) {
+                PackageInstaller.STATUS_SUCCESS -> return
+                PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                    AppUpdateInstallReceiver.clearPendingRelaunch(ctx)
+                    // Some OEM ROMs (e.g. strict MIUI/HyperOS) may still ask for user
+                    // confirmation despite INSTALL_PACKAGES; try Root fallback if available.
+                    val fallbackProbe = probeRootEnvironment()
+                    if (fallbackProbe.hasRoot && apkFile.exists()) {
+                        runCatching { installer.abandonSession(sessionId) }
+                        Log.w(TAG, "Privileged PackageInstaller requested user action; falling back to Root install")
+                        state =
+                            state.copy(
+                                mode = "apk_root",
+                                phase = "installing",
+                                message = "系统 ROM 要求特权安装确认，已自动切换为 Root 免重启覆盖安装…",
+                                updatedAtMillis = System.currentTimeMillis(),
+                            )
+                        installApkViaRoot(ctx, apkFile, relaunchActivity)
+                        return
+                    }
+                    val confirmIntent = res.confirmIntent
+                    if (confirmIntent != null) {
+                        confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        launchIntentOnMain(ctx, confirmIntent)
+                        state =
+                            state.copy(
+                                phase = "installer_opened",
+                                message = "当前系统 ROM 限制了特权静默安装，已拉起确认界面（授予 Root 可完全绕过）",
+                                updatedAtMillis = System.currentTimeMillis(),
+                            )
+                        return
+                    }
+                    throw IllegalStateException("当前系统 ROM 要求人工确认安装，且未返回确认窗口（授予 Root 可绕过）")
+                }
+                else -> {
+                    AppUpdateInstallReceiver.clearPendingRelaunch(ctx)
+                    throw IllegalStateException(
+                        AppUpdateValidation.formatPackageInstallerFailure(
+                            res.status,
+                            res.statusMessage,
+                        ),
+                    )
+                }
+            }
+        } catch (e: Throwable) {
+            if (!committed && sessionId >= 0) {
+                runCatching { installer.abandonSession(sessionId) }
+            }
+            AppUpdateInstallReceiver.clearPendingRelaunch(ctx)
+            throw e
+        } finally {
+            if (sessionId >= 0) {
+                AppUpdateInstallReceiver.unregisterCallback(sessionId)
+            }
+            if (apkFile.exists()) {
+                apkFile.delete()
+            }
+        }
+    }
+
     private fun openSystemInstaller(ctx: Context, apkFile: File) {
         val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.app_update", apkFile)
         val intent =
@@ -588,8 +743,12 @@ class AppUpdaterPlugin :
                 if (activity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         systemInstallerPackage(ctx)?.let { intent.setPackage(it) }
+        launchIntentOnMain(ctx, intent)
+    }
+
+    private fun launchIntentOnMain(ctx: Context, intent: Intent) {
         val errorRef = arrayOfNulls<Throwable>(1)
-        val latch = java.util.concurrent.CountDownLatch(1)
+        val latch = CountDownLatch(1)
         main.post {
             try {
                 (activity ?: ctx).startActivity(intent)
@@ -641,6 +800,7 @@ class AppUpdaterPlugin :
         val appFlags = pkgInfo?.applicationInfo?.flags ?: 0
         val isSystemApp = (appFlags and ApplicationInfo.FLAG_SYSTEM) != 0
         val isUpdatedSystemApp = (appFlags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+        val privilegedInstall = canPrivilegedInstall(ctx)
         val probe = probeRootEnvironment()
         val moduleManager =
             when {
@@ -649,11 +809,14 @@ class AppUpdaterPlugin :
                 AppUpdateValidation.isSafeShellToken(probe.apdPath) -> "apatch"
                 else -> null
             }
+        val installedTemplateSha = probe.moduleTemplateSha256 ?: readSystemTemplateSha256()
         return mapOf(
             "packageName" to ctx.packageName,
             "versionName" to (pkgInfo?.versionName ?: ""),
             "versionCode" to (pkgInfo?.let { packageVersionCode(it) } ?: 0L),
             "canRequestPackageInstalls" to canRequestPackageInstalls(ctx),
+            "canPrivilegedInstall" to privilegedInstall,
+            "canSilentInstall" to (privilegedInstall || probe.hasRoot),
             "hasRoot" to probe.hasRoot,
             "rootManager" to moduleManager,
             "canInstallMagiskModule" to (probe.hasRoot && moduleManager != null),
@@ -662,9 +825,22 @@ class AppUpdaterPlugin :
             "installedModuleVersion" to probe.moduleProps["version"],
             "installedModuleVersionCode" to probe.moduleProps["versionCode"]?.toIntOrNull(),
             "installedModuleUpdateJson" to probe.moduleProps["updateJson"],
-            "installedModuleTemplateSha256" to probe.moduleTemplateSha256,
+            "installedModuleTemplateSha256" to installedTemplateSha,
         )
     }
+
+    private fun canPrivilegedInstall(ctx: Context): Boolean =
+        runCatching {
+            ctx.checkSelfPermission(Manifest.permission.INSTALL_PACKAGES) ==
+                PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+
+    private fun readSystemTemplateSha256(): String? =
+        runCatching {
+            val file = File(SYSTEM_TEMPLATE_SHA256_PATH)
+            if (!file.isFile || !file.canRead()) return@runCatching null
+            AppUpdateValidation.normalizeSha256(file.readText(Charsets.UTF_8))
+        }.getOrNull()
 
     private fun probeRootEnvironment(): RootProbeResult {
         val su = resolveSuBinary()
@@ -692,7 +868,7 @@ class AppUpdaterPlugin :
               echo "MOD_TPL=$(tr -d '\r\n ' < /data/adb/modules/nekokolpa2_pvg/template_sha256)"
             fi
             """.trimIndent()
-        val res = runSuCommand(script, suBinary = su, timeoutSeconds = 5)
+        val res = runSuCommand(script, suBinary = su, timeoutSeconds = 3)
         if (res.exitCode != 0 || res.output.isBlank()) {
             return RootProbeResult(hasRoot = false)
         }
@@ -860,6 +1036,7 @@ class AppUpdaterPlugin :
             listOf(
                 "/debug_ramdisk/su",
                 "/sbin/su",
+                "/system_ext/bin/su",
                 "/system/bin/su",
                 "/system/xbin/su",
                 "/su/bin/su",
@@ -1014,6 +1191,7 @@ class AppUpdaterPlugin :
         private const val STAGED_APPLY_SCRIPT = "/data/local/tmp/esim_matrix_apply.sh"
         private const val STAGED_APPLY_LOG = "/data/local/tmp/esim_matrix_apply.log"
         private const val STAGED_MODULE_ZIP = "/data/local/tmp/esim_matrix_module.zip"
+        private const val SYSTEM_TEMPLATE_SHA256_PATH = "/system/etc/esim_matrix_template_sha256"
         private val INSTALLER_PACKAGES =
             listOf(
                 "com.google.android.packageinstaller",

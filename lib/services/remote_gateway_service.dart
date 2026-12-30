@@ -2996,7 +2996,7 @@ class RemoteGatewayService {
 
     if (!stateOnly) {
       final caps = await _appUpdater.getCapabilities().timeout(
-        const Duration(seconds: 6),
+        const Duration(seconds: 8),
         onTimeout: () => const AppUpdateCapabilities.unsupported(),
       );
       _cachedUpdateCapabilities = caps;
@@ -3038,6 +3038,7 @@ class RemoteGatewayService {
   }) async {
     const allowedModes = <String>{
       'auto',
+      'apk_privileged',
       'apk_root',
       'apk_system_installer',
       'magisk_module',

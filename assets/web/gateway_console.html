@@ -2283,6 +2283,7 @@
       setBadge(badge, '已是最新', 'on');
     }
 
+    const canSilent = !!(caps.canPrivilegedInstall || caps.canSilentInstall || caps.hasRoot);
     if (banner) {
       if (reconnecting || running || rebootReq || avail) {
         banner.classList.remove('hide');
@@ -2299,7 +2300,9 @@
           $('#ovUpdateTitle').textContent = `发现新版本 v${avail.version} (build ${avail.build})`;
           $('#ovUpdateSub').textContent = sync === 'templateChanged'
             ? '包含 Magisk 模块脚本/权限变更，建议刷入模块并重启'
-            : (caps.hasRoot ? '支持 Root 一键免重启覆盖更新 APK' : '前往更新卡片下载安装');
+            : (caps.canPrivilegedInstall
+              ? '支持系统特权免 Root 一键静默覆盖更新 APK'
+              : (caps.hasRoot ? '支持 Root 一键免重启覆盖更新 APK' : '前往更新卡片下载安装'));
         }
       } else {
         banner.classList.add('hide');
@@ -2308,9 +2311,13 @@
 
     const rows = [];
     rows.push(`<div class="row-line"><span class="row-label">当前运行版本</span><span class="row-value mono"><strong>v${esc(cur.version || '—')} (build ${esc(cur.build || 0)})</strong></span></div>`);
-    const rootLabel = caps.hasRoot
-      ? `已获取 Root${caps.rootManager ? ` · ${caps.rootManager}` : ''}`
-      : (caps.supported ? '未获取 Root（将拉起系统安装器）' : '当前运行环境不支持本地安装');
+    const rootLabel = caps.canPrivilegedInstall
+      ? (caps.hasRoot
+        ? `系统特权静默安装 (INSTALL_PACKAGES) + Root${caps.rootManager ? ` · ${caps.rootManager}` : ''}`
+        : '系统特权静默安装 (INSTALL_PACKAGES，免 Root)')
+      : (caps.hasRoot
+        ? `已获取 Root${caps.rootManager ? ` · ${caps.rootManager}` : ''}`
+        : (caps.supported ? '未获取特权/Root（将拉起系统安装器）' : '当前运行环境不支持本地安装'));
     rows.push(`<div class="row-line"><span class="row-label">安装能力</span><span class="row-value">${esc(rootLabel)}</span></div>`);
     if (caps.installedModuleVersion || caps.installedModuleVersionCode) {
       const modInfo = `${caps.installedModuleVersion || '已安装'} (code ${caps.installedModuleVersionCode || '?'})${caps.installedModuleUpdateJson ? ' · 已配 updateJson' : ' · 未配 updateJson'}`;
@@ -2348,7 +2355,7 @@
 
     if (avail) {
       const syncHint = sync === 'templateChanged'
-        ? `<div class="notice" style="margin-top:10px;border-color:var(--warning);color:var(--warning);">⚠️ 本次更新包含 Magisk 模块脚本或权限白名单变更，建议点「一键刷入 Magisk 模块」并重启生效。</div>`
+        ? `<div class="notice" style="margin-top:10px;border-color:var(--warning);color:var(--warning);">⚠️ 本次更新包含 Magisk 模块脚本或权限白名单变更，建议${caps.canInstallMagiskModule ? '点「一键刷入 Magisk 模块」' : '在 Magisk/KSU 中点击更新模块'}并重启生效。</div>`
         : sync === 'legacyModule'
           ? `<div class="notice" style="margin-top:10px;">ℹ️ 当前面具模块尚未启用 <code>updateJson</code>；建议先刷一次 Magisk 模块，之后在面具里也能原生一键更新（日常仅更 APK 则无需重启）。</div>`
           : sync === 'upToDate'
@@ -2373,7 +2380,7 @@
     } else if (!running && !reconnecting && avail) {
       const preferMagisk = caps.canInstallMagiskModule && avail.magiskZipUrl && sync === 'templateChanged';
       if (caps.supported && avail.downloadUrl) {
-        const apkLabel = caps.hasRoot ? '⚡ 一键更新 APK（免重启）' : '⬇ 手机端下载安装 APK';
+        const apkLabel = canSilent ? '⚡ 一键更新 APK（免重启）' : '⬇ 手机端下载安装 APK';
         acts.push(`<button type="button" class="sm ${preferMagisk ? '' : 'primary'}" data-act="applyUpdateApk">${apkLabel}</button>`);
       }
       if (caps.canInstallMagiskModule && avail.magiskZipUrl) {
@@ -2414,7 +2421,7 @@
         S.updateInfo = { ...(S.updateInfo || {}), ...r };
         const phase = r && r.job ? r.job.phase : 'idle';
         const mode = r && r.job ? r.job.mode : '';
-        if (phase === 'installing' && mode === 'apk_root' && S.reconnectingFromBuild === 0) {
+        if (phase === 'installing' && (mode === 'apk_root' || mode === 'apk_privileged') && S.reconnectingFromBuild === 0) {
           S.expectApkRootRestart = true;
           S.reconnectingFromBuild = newBuild || (S.data && S.data.status ? Number(S.data.status.appBuild || 0) : 1);
           S.reconnectStartedAt = Date.now();
@@ -3136,10 +3143,12 @@
     if (act === 'checkUpdate') return run(() => loadUpdateInfo(true, false));
     if (act === 'applyUpdateApk') return run(async () => {
       const caps = (S.updateInfo && S.updateInfo.capabilities) || {};
-      const mode = caps.hasRoot ? 'apk_root' : 'apk_system_installer';
+      const mode = caps.canPrivilegedInstall
+        ? 'apk_privileged'
+        : (caps.hasRoot ? 'apk_root' : 'apk_system_installer');
       const r = await api('/api/v1/update/apply', 'POST', { mode, relaunchActivity: false });
       if (S.updateInfo) S.updateInfo.job = r.job;
-      S.expectApkRootRestart = (mode === 'apk_root');
+      S.expectApkRootRestart = (mode === 'apk_privileged' || mode === 'apk_root' || mode === 'auto');
       S.reconnectingFromBuild = 0;
       S.reconnectStartedAt = 0;
       renderUpdateBox();

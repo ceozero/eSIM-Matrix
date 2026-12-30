@@ -647,6 +647,14 @@ void main() {
       expect(badMode.status, HttpStatus.conflict);
       expect((badMode.body! as Map)['error'], 'invalid_mode');
 
+      final privApply = await post(
+        '/api/v1/update/apply',
+        payload: {'mode': 'apk_privileged'},
+      );
+      expect(privApply.status, HttpStatus.ok);
+      expect((privApply.body! as Map)['mode'], 'apk_privileged');
+      expect(fakeAppUpdater.lastMode, 'apk_privileged');
+
       final apkApply = await post('/api/v1/update/apply', payload: {'mode': 'apk_root'});
       expect(apkApply.status, HttpStatus.ok);
       expect((apkApply.body! as Map)['mode'], 'apk_root');
@@ -1075,6 +1083,7 @@ class _FakeAppUpdater extends AppUpdaterService {
         versionName: '1.4.8',
         versionCode: 152,
         canRequestPackageInstalls: true,
+        canPrivilegedInstall: true,
         hasRoot: true,
         rootManager: 'magisk',
         canInstallMagiskModule: true,

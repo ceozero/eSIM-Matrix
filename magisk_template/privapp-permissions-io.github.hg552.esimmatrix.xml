@@ -7,5 +7,6 @@
         <permission name="android.permission.READ_PHONE_STATE"/>
         <permission name="android.permission.SCHEDULE_EXACT_ALARM"/>
         <permission name="android.permission.SECURE_ELEMENT_PRIVILEGED_OPERATION"/>
+        <permission name="android.permission.INSTALL_PACKAGES"/>
     </privapp-permissions>
 </permissions>

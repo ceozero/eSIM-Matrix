@@ -2,6 +2,15 @@
 
 All notable changes to **eSIM-Matrix** (formerly eUICC-Nexus, based on upstream NekokoLPA2) are documented in this file.
 
+## [1.4.9+157] - 2026-12-31
+
+### ⚡ 系统特权 INSTALL_PACKAGES 免 Root 静默一键更新 (Privileged Silent Self-Update without Root Grant)
+- **新增 `/system/priv-app` 系统特权静默安装通道（`apk_privileged`）**：
+  - `magisk_template/privapp-permissions-io.github.hg552.esimmatrix.xml` 与特权版 `AndroidManifest.xml` 新增 `android.permission.INSTALL_PACKAGES` 权限白名单，刷入一次本版 Magisk 模块重启后，后续覆盖更新 APK 直接通过 Android 原生 `PackageInstaller` 静默完成，**无需给 App 手动授予 Magisk / KernelSU / APatch Root 权限，也无需点击手机屏幕确认**；
+  - 新增 `AppUpdateInstallReceiver` 接收安装回调并在更新后与 `MY_PACKAGE_REPLACED` 双保险自动恢复 `:8787` 网关服务；若个别魔改 ROM 拦截特权静默，自动回退 Root 静默安装或拉起确认界面；
+  - `package_rooted_android.py` 同步写入可读的 `/system/etc/esim_matrix_template_sha256`，免 Root 时也能准确判断模块模板是否变更。
+- **更新优先级与探测优化**：自动模式优先走 `apk_privileged` → `apk_root` → `apk_system_installer`，走 `apk_privileged` 时不再调用 `su` 弹窗打扰；缩短 Root 探测超时至 3 秒，防止未授 Root 时拖超时导致丢失特权安装能力检测。
+
 ## [1.4.9+156] - 2026-12-30
 
 ### 🔀 eSIM-Hub 卡槽一键切换与双源 CI 自动发版 (Hub TM Slot Switcher & Multi-Platform Hub Release)

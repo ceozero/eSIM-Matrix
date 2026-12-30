@@ -91,11 +91,37 @@ void main() {
       );
     });
 
-    test('returns notApplicable without root', () {
+    test('returns notApplicable without root or system template hash', () {
       const caps = AppUpdateCapabilities(supported: true, hasRoot: false);
       expect(
         evaluateMagiskModuleSync(capabilities: caps, update: sampleUpdate()),
         MagiskModuleSyncStatus.notApplicable,
+      );
+    });
+
+    test('evaluates template sync without root when system template hash is present', () {
+      const upToDateCaps = AppUpdateCapabilities(
+        supported: true,
+        canPrivilegedInstall: true,
+        hasRoot: false,
+        isSystemApp: true,
+        installedModuleTemplateSha256: hashA,
+      );
+      expect(upToDateCaps.canSilentInstall, isTrue);
+      expect(upToDateCaps.preferredApkMode, 'apk_privileged');
+      expect(
+        evaluateMagiskModuleSync(
+          capabilities: upToDateCaps,
+          update: sampleUpdate(templateSha256: hashA),
+        ),
+        MagiskModuleSyncStatus.upToDate,
+      );
+      expect(
+        evaluateMagiskModuleSync(
+          capabilities: upToDateCaps,
+          update: sampleUpdate(templateSha256: hashB),
+        ),
+        MagiskModuleSyncStatus.templateChanged,
       );
     });
   });
@@ -144,6 +170,7 @@ void main() {
             'versionName': '1.4.8',
             'versionCode': 152,
             'canRequestPackageInstalls': true,
+            'canPrivilegedInstall': true,
             'hasRoot': true,
             'rootManager': 'magisk',
             'canInstallMagiskModule': true,
@@ -178,6 +205,9 @@ void main() {
       );
       final caps = await updater.getCapabilities();
       expect(caps.supported, isTrue);
+      expect(caps.canPrivilegedInstall, isTrue);
+      expect(caps.canSilentInstall, isTrue);
+      expect(caps.preferredApkMode, 'apk_privileged');
       expect(caps.hasRoot, isTrue);
       expect(caps.rootManager, 'magisk');
       expect(caps.installedModuleVersionCode, 152);

@@ -29,6 +29,7 @@ class AppUpdateCapabilities {
     this.versionName = '',
     this.versionCode = 0,
     this.canRequestPackageInstalls = false,
+    this.canPrivilegedInstall = false,
     this.hasRoot = false,
     this.rootManager,
     this.canInstallMagiskModule = false,
@@ -47,8 +48,19 @@ class AppUpdateCapabilities {
   final String versionName;
   final int versionCode;
   final bool canRequestPackageInstalls;
+  final bool canPrivilegedInstall;
   final bool hasRoot;
   final String? rootManager;
+
+  /// True when the app can overwrite-install APKs silently without user tap
+  /// (either via `/system/priv-app` `INSTALL_PACKAGES` or via Root `su`).
+  bool get canSilentInstall => canPrivilegedInstall || hasRoot;
+
+  /// Best APK install mode for this device, preferring `INSTALL_PACKAGES`
+  /// (requires no Root grant), then Root, then system installer UI.
+  String get preferredApkMode => canPrivilegedInstall
+      ? 'apk_privileged'
+      : (hasRoot ? 'apk_root' : 'apk_system_installer');
   final bool canInstallMagiskModule;
   final bool isSystemApp;
   final bool isUpdatedSystemApp;
@@ -72,6 +84,7 @@ class AppUpdateCapabilities {
       versionName: strOrNull(map['versionName']) ?? '',
       versionCode: intOrNull(map['versionCode']) ?? 0,
       canRequestPackageInstalls: map['canRequestPackageInstalls'] == true,
+      canPrivilegedInstall: map['canPrivilegedInstall'] == true,
       hasRoot: map['hasRoot'] == true,
       rootManager: strOrNull(map['rootManager']),
       canInstallMagiskModule: map['canInstallMagiskModule'] == true,
@@ -92,6 +105,8 @@ class AppUpdateCapabilities {
     'versionName': versionName,
     'versionCode': versionCode,
     'canRequestPackageInstalls': canRequestPackageInstalls,
+    'canPrivilegedInstall': canPrivilegedInstall,
+    'canSilentInstall': canSilentInstall,
     'hasRoot': hasRoot,
     'rootManager': ?rootManager,
     'canInstallMagiskModule': canInstallMagiskModule,
@@ -195,11 +210,12 @@ MagiskModuleSyncStatus evaluateMagiskModuleSync({
       update.magiskZipUrl!.isEmpty) {
     return MagiskModuleSyncStatus.notApplicable;
   }
-  if (!capabilities.supported || !capabilities.hasRoot) {
+  if (!capabilities.supported) {
     return MagiskModuleSyncStatus.notApplicable;
   }
   final hasInstalledModule =
       capabilities.installedModuleVersionCode != null ||
+      capabilities.installedModuleTemplateSha256 != null ||
       capabilities.isSystemApp;
   if (!hasInstalledModule) {
     return MagiskModuleSyncStatus.notApplicable;
@@ -217,6 +233,10 @@ MagiskModuleSyncStatus evaluateMagiskModuleSync({
     return remoteHash == installedHash
         ? MagiskModuleSyncStatus.upToDate
         : MagiskModuleSyncStatus.templateChanged;
+  }
+
+  if (!capabilities.hasRoot) {
+    return MagiskModuleSyncStatus.notApplicable;
   }
 
   final hasUpdateJson =

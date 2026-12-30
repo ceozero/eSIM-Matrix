@@ -14,6 +14,7 @@ DEFAULT_PERMISSION_PATH = (
     "system/etc/default-permissions/default-permissions-io.github.hg552.esimmatrix.xml"
 )
 TEMPLATE_SHA256_PATH = "template_sha256"
+SYSTEM_TEMPLATE_SHA256_PATH = "system/etc/esim_matrix_template_sha256"
 TEMPLATE_HASH_INPUTS = (
     "customize.sh",
     "service.sh",
@@ -27,6 +28,7 @@ LF_TEXT_FILES = {
     PERMISSION_PATH,
     DEFAULT_PERMISSION_PATH,
     TEMPLATE_SHA256_PATH,
+    SYSTEM_TEMPLATE_SHA256_PATH,
     "META-INF/com/google/android/update-binary",
     "META-INF/com/google/android/updater-script",
 }
@@ -88,6 +90,7 @@ def package(
         "customize.sh": _read_lf(template / "customize.sh"),
         "service.sh": _read_lf(template / "service.sh"),
         TEMPLATE_SHA256_PATH: f"{template_sha256}\n".encode("utf-8"),
+        SYSTEM_TEMPLATE_SHA256_PATH: f"{template_sha256}\n".encode("utf-8"),
         PERMISSION_PATH: _read_lf(template / "privapp-permissions-io.github.hg552.esimmatrix.xml"),
         DEFAULT_PERMISSION_PATH: _read_lf(
             template / "default-permissions-io.github.hg552.esimmatrix.xml"

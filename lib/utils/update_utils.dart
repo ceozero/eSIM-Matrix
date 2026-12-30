@@ -173,7 +173,9 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       MagiskModuleSyncStatus.templateChanged => (
         Icons.warning_amber_rounded,
         Colors.orange,
-        '本次更新包含 Magisk 模块脚本或权限白名单变更，建议点击「刷入 Magisk 模块」并重启生效。',
+        _caps.canInstallMagiskModule
+            ? '本次更新包含 Magisk 模块脚本或权限白名单变更，建议点击「刷入 Magisk 模块」并重启生效。'
+            : '本次更新包含 Magisk 模块脚本或权限白名单变更，建议在 Magisk/KSU 中更新一次模块并重启生效（或授予 Root 后在此一键刷入）。',
       ),
       MagiskModuleSyncStatus.legacyModule => (
         Icons.info_outline_rounded,
@@ -381,16 +383,12 @@ class _UpdateDialogState extends State<_UpdateDialog> {
             ),
           if (preferMagisk)
             OutlinedButton(
-              onPressed: () => _startUpdate(
-                _caps.hasRoot ? 'apk_root' : 'apk_system_installer',
-              ),
+              onPressed: () => _startUpdate(_caps.preferredApkMode),
               child: const Text('仅更 APK'),
             ),
           ElevatedButton(
             onPressed: () => _startUpdate(
-              preferMagisk
-                  ? 'magisk_module'
-                  : (_caps.hasRoot ? 'apk_root' : 'apk_system_installer'),
+              preferMagisk ? 'magisk_module' : _caps.preferredApkMode,
             ),
             style: ElevatedButton.styleFrom(
               backgroundColor: theme.primaryColor,
@@ -399,7 +397,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
             child: Text(
               preferMagisk
                   ? '一键刷 Magisk 模块'
-                  : (_caps.hasRoot ? '一键更新 (免重启)' : '一键下载安装'),
+                  : (_caps.canSilentInstall ? '一键更新 (免重启)' : '一键下载安装'),
             ),
           ),
         ] else if (!_job.isRunning)

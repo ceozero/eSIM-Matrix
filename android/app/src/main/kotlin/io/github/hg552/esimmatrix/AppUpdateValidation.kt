@@ -30,8 +30,60 @@ internal object AppUpdateValidation {
     /** Upper bound to protect /data against runaway responses. */
     const val MAX_PACKAGE_BYTES = 300_000_000L
 
+    /** Supported self-update execution modes. */
+    val ALLOWED_UPDATE_MODES: Set<String> =
+        setOf(
+            "auto",
+            "apk_privileged",
+            "apk_root",
+            "apk_system_installer",
+            "magisk_module",
+        )
+
     private val SHA256_REGEX = Regex("^[0-9a-fA-F]{64}$")
     private val SAFE_PATH_REGEX = Regex("^[A-Za-z0-9_./:-]+$")
+
+    /** Whether [mode] is a recognized update mode. */
+    fun isAllowedUpdateMode(mode: String?): Boolean =
+        mode != null && ALLOWED_UPDATE_MODES.contains(mode)
+
+    /**
+     * Resolves `auto` into the best available APK install strategy:
+     * 1) `apk_privileged` via `android.permission.INSTALL_PACKAGES` (no Root prompt needed)
+     * 2) `apk_root` via detached `su` + `pm install -r`
+     * 3) `apk_system_installer` fallback
+     */
+    fun selectEffectiveUpdateMode(
+        requestedMode: String,
+        canPrivilegedInstall: Boolean,
+        hasRoot: Boolean,
+    ): String =
+        when (requestedMode) {
+            "auto" ->
+                when {
+                    canPrivilegedInstall -> "apk_privileged"
+                    hasRoot -> "apk_root"
+                    else -> "apk_system_installer"
+                }
+            else -> requestedMode
+        }
+
+    /** Formats Android `PackageInstaller.STATUS_FAILURE_*` status codes cleanly. */
+    fun formatPackageInstallerFailure(status: Int, statusMessage: String?): String {
+        val reason =
+            when (status) {
+                2 -> "安装被系统策略拦截"
+                3 -> "安装已中止"
+                4 -> "安装包无效或损坏"
+                5 -> "与已安装应用冲突（签名或版本不兼容）"
+                6 -> "设备存储空间不足"
+                7 -> "安装包与当前设备或系统版本不兼容"
+                8 -> "系统安装器响应超时"
+                else -> "系统特权安装失败（code=$status）"
+            }
+        val detail = statusMessage?.trim().orEmpty()
+        return if (detail.isNotEmpty()) "$reason：$detail" else reason
+    }
 
     /** Extracts the lowercase host from an HTTPS URL, rejecting userinfo spoofing. */
     private fun extractHttpsHost(url: String?): String? {

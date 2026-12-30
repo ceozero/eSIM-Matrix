@@ -159,4 +159,56 @@ class AppUpdateValidationTest {
         assertTrue(script.contains("am start -n io.github.hg552.esimmatrix.privileged/io.github.hg552.esimmatrix.MainActivity"))
         assertTrue(script.contains("rm -f /data/local/tmp/esim_matrix_apply.sh"))
     }
+
+    @Test
+    fun selectsEffectiveUpdateModePreferringPrivilegedOverRootOverSystemInstaller() {
+        assertTrue(AppUpdateValidation.isAllowedUpdateMode("apk_privileged"))
+        assertTrue(AppUpdateValidation.isAllowedUpdateMode("apk_root"))
+        assertFalse(AppUpdateValidation.isAllowedUpdateMode("bogus"))
+
+        assertEquals(
+            "apk_privileged",
+            AppUpdateValidation.selectEffectiveUpdateMode(
+                requestedMode = "auto",
+                canPrivilegedInstall = true,
+                hasRoot = false,
+            ),
+        )
+        assertEquals(
+            "apk_privileged",
+            AppUpdateValidation.selectEffectiveUpdateMode(
+                requestedMode = "auto",
+                canPrivilegedInstall = true,
+                hasRoot = true,
+            ),
+        )
+        assertEquals(
+            "apk_root",
+            AppUpdateValidation.selectEffectiveUpdateMode(
+                requestedMode = "auto",
+                canPrivilegedInstall = false,
+                hasRoot = true,
+            ),
+        )
+        assertEquals(
+            "apk_system_installer",
+            AppUpdateValidation.selectEffectiveUpdateMode(
+                requestedMode = "auto",
+                canPrivilegedInstall = false,
+                hasRoot = false,
+            ),
+        )
+        assertEquals(
+            "apk_root",
+            AppUpdateValidation.selectEffectiveUpdateMode(
+                requestedMode = "apk_root",
+                canPrivilegedInstall = true,
+                hasRoot = true,
+            ),
+        )
+        assertTrue(
+            AppUpdateValidation.formatPackageInstallerFailure(5, "INSTALL_FAILED_UPDATE_INCOMPATIBLE")
+                .contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE"),
+        )
+    }
 }
