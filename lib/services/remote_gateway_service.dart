@@ -3003,7 +3003,7 @@ class RemoteGatewayService {
       if (refresh || _lastUpdateCheckAtMillis == null) {
         final found = await _updateService
             .checkForUpdates()
-            .timeout(const Duration(seconds: 12), onTimeout: () => null);
+            .timeout(const Duration(seconds: 22), onTimeout: () => null);
         _cachedAvailableUpdate = found;
         _lastUpdateCheckAtMillis = DateTime.now().millisecondsSinceEpoch;
       }
@@ -3022,6 +3022,7 @@ class RemoteGatewayService {
     return {
       'current': {'version': current.version, 'build': current.build},
       'feedUrl': _updateService.effectiveConfigUrl,
+      'feedUrls': _updateService.effectiveConfigUrls,
       'checkedAtMillis': ?checkedAtMillis,
       'updateAvailable': available != null,
       'available': ?availableJson,
@@ -3048,7 +3049,7 @@ class RemoteGatewayService {
     if (target == null) {
       target = await _updateService
           .checkForUpdates()
-          .timeout(const Duration(seconds: 12), onTimeout: () => null);
+          .timeout(const Duration(seconds: 22), onTimeout: () => null);
       _cachedAvailableUpdate = target;
       _lastUpdateCheckAtMillis = DateTime.now().millisecondsSinceEpoch;
     }

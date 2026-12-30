@@ -9,8 +9,11 @@ import org.junit.Test
 
 class AppUpdateValidationTest {
     @Test
-    fun allowsHttpsGithubReleaseAndAssetHosts() {
+    fun allowsHttpsCnbAndGithubReleaseAndAssetHosts() {
         listOf(
+            "https://cnb.cool/ceozero/eSIM-Matrix/-/releases/download/v1.4.9%2B155/app.apk",
+            "https://asset.cnb.cool/assets/t/1m1713Fv6nUdLIvLo0SeCnuwTPE",
+            "https://assets.cnb.cool/file.zip",
             "https://github.com/ceozero/eSIM-Matrix/releases/download/v1.4.8%2B152/app.apk",
             "https://objects.githubusercontent.com/github-production-release-asset/foo.apk?sig=1",
             "https://release-assets.githubusercontent.com/asset.zip",
@@ -25,6 +28,9 @@ class AppUpdateValidationTest {
         listOf(
             null,
             "",
+            "http://cnb.cool/ceozero/eSIM-Matrix/-/releases/download/v1/app.apk",
+            "https://cnb.cool.evil.example/app.apk",
+            "https://cnb.cool@evil.example/app.apk",
             "http://github.com/ceozero/eSIM-Matrix/releases/download/v1/app.apk",
             "https://evil.example/app.apk",
             "https://github.com.evil.example/app.apk",
@@ -33,6 +39,20 @@ class AppUpdateValidationTest {
         ).forEach { url ->
             assertFalse("expected rejected: $url", AppUpdateValidation.isAllowedDownloadUrl(url))
         }
+    }
+
+    @Test
+    fun sanitizesCandidateUrlsPreservingCnbFirstGithubFallbackOrder() {
+        val cnb = "https://cnb.cool/ceozero/eSIM-Matrix/-/releases/download/v1.4.9%2B155/app.apk"
+        val gh = "https://github.com/ceozero/eSIM-Matrix/releases/download/v1.4.9%2B155/app.apk"
+        val evil = "https://evil.example/app.apk"
+        assertEquals(
+            listOf(cnb, gh),
+            AppUpdateValidation.sanitizeCandidateUrls(cnb, listOf(cnb, evil, gh, cnb)),
+        )
+        assertEquals("CNB", AppUpdateValidation.describeMirrorHost(cnb))
+        assertEquals("CNB", AppUpdateValidation.describeMirrorHost("https://asset.cnb.cool/assets/t/abc"))
+        assertEquals("GitHub", AppUpdateValidation.describeMirrorHost(gh))
     }
 
     @Test

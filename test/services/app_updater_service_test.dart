@@ -1,5 +1,8 @@
+import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:nlpa2/services/app_updater_service.dart';
 import 'package:nlpa2/services/update_feed.dart';
 import 'package:nlpa2/services/update_service.dart';
@@ -16,17 +19,26 @@ void main() {
   UpdateInfo sampleUpdate({String? templateSha256 = hashA}) => UpdateInfo(
     version: '1.4.9',
     build: 153,
-    url: 'https://github.com/ceozero/eSIM-Matrix/releases/tag/v1.4.9%2B153',
+    url: 'https://cnb.cool/ceozero/eSIM-Matrix/-/releases/tag/v1.4.9%2B153',
     downloadUrl:
-        'https://github.com/ceozero/eSIM-Matrix/releases/download/v1.4.9%2B153/app.apk',
+        'https://cnb.cool/ceozero/eSIM-Matrix/-/releases/download/v1.4.9%2B153/app.apk',
+    downloadUrls: const [
+      'https://cnb.cool/ceozero/eSIM-Matrix/-/releases/download/v1.4.9%2B153/app.apk',
+      'https://github.com/ceozero/eSIM-Matrix/releases/download/v1.4.9%2B153/app.apk',
+    ],
     magiskZipUrl:
-        'https://github.com/ceozero/eSIM-Matrix/releases/download/v1.4.9%2B153/module.zip',
+        'https://cnb.cool/ceozero/eSIM-Matrix/-/releases/download/v1.4.9%2B153/module.zip',
+    magiskZipUrls: const [
+      'https://cnb.cool/ceozero/eSIM-Matrix/-/releases/download/v1.4.9%2B153/module.zip',
+      'https://github.com/ceozero/eSIM-Matrix/releases/download/v1.4.9%2B153/module.zip',
+    ],
     apkSha256: hashA,
     apkSize: 62794901,
     magiskZipSha256: hashB,
     magiskZipSize: 33260921,
     magiskTemplateSha256: templateSha256,
     changelog: 'Test release',
+    source: 'cnb',
   );
 
   group('evaluateMagiskModuleSync', () {
@@ -180,6 +192,7 @@ void main() {
       expect(apkJob.mode, 'apk_root');
       final apkArgs = recordedCalls.last.arguments as Map;
       expect(apkArgs['url'], update.downloadUrl);
+      expect(apkArgs['urls'], update.effectiveDownloadUrls);
       expect(apkArgs['expectedSha256'], update.apkSha256);
       expect(apkArgs['relaunchActivity'], isTrue);
 
@@ -190,9 +203,53 @@ void main() {
       expect(modJob.mode, 'magisk_module');
       final modArgs = recordedCalls.last.arguments as Map;
       expect(modArgs['url'], update.magiskZipUrl);
+      expect(modArgs['urls'], update.effectiveMagiskZipUrls);
       expect(modArgs['expectedSha256'], update.magiskZipSha256);
 
       expect(await updater.rebootDevice(), isTrue);
+    });
+
+    test('UpdateService tries CNB feed first and falls back to GitHub on failure', () async {
+      final requestedHosts = <String>[];
+      final mockClient = MockClient((request) async {
+        requestedHosts.add(request.url.host);
+        if (request.url.host == 'cnb.cool') {
+          return http.Response('upstream error', 503);
+        }
+        final desktopEntry = {
+          'version': '9.9.9',
+          'build': 9999,
+          'url': 'https://github.com/ceozero/eSIM-Matrix/releases/tag/v9.9.9',
+          'download_url':
+              'https://github.com/ceozero/eSIM-Matrix/releases/download/v9.9.9/app.bin',
+          'download_urls': [
+            'https://cnb.cool/ceozero/eSIM-Matrix/-/releases/download/v9.9.9/app.bin',
+            'https://github.com/ceozero/eSIM-Matrix/releases/download/v9.9.9/app.bin',
+          ],
+        };
+        return http.Response(
+          jsonEncode({
+            'windows': {'open': desktopEntry, 'std': desktopEntry},
+            'linux': {'open': desktopEntry, 'std': desktopEntry},
+          }),
+          200,
+        );
+      });
+
+      final service = UpdateService(
+        configUrlsOverride: const [
+          'https://cnb.cool/ceozero/eSIM-Matrix/-/releases/latest/download/privileged_update_feed.json',
+          'https://github.com/ceozero/eSIM-Matrix/releases/latest/download/privileged_update_feed.json',
+        ],
+        httpClient: mockClient,
+      );
+      final update = await service.checkForUpdates();
+      expect(requestedHosts, ['cnb.cool', 'github.com']);
+      expect(update, isNotNull);
+      expect(update!.build, 9999);
+      expect(update.source, 'github');
+      expect(update.effectiveDownloadUrls.first, contains('cnb.cool'));
+      expect(update.effectiveDownloadUrls.last, contains('github.com'));
     });
 
     test('returns unsupported cleanly on non-Android hosts', () async {

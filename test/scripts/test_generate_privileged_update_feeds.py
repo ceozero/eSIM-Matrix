@@ -104,6 +104,42 @@ class PrivilegedUpdateFeedsTest(unittest.TestCase):
         )
         self.assertIn("Added one-click update", outputs["magisk_changelog"].read_text(encoding="utf-8"))
 
+    def test_generate_feeds_dual_mirror_cnb_primary_github_fallback(self):
+        packager.package(self.apk, self.zip_path, "1.4.8+152")
+        cnb_dir = Path(self.temp.name) / "dist_cnb"
+        outputs = feeds.generate_feeds(
+            apk=self.apk,
+            magisk_zip=self.zip_path,
+            version="1.4.8+152",
+            repo="ceozero/eSIM-Matrix",
+            out_dir=self.out_dir,
+            cnb_repo="ceozero/eSIM-Matrix",
+            cnb_out_dir=cnb_dir,
+            signer_file=self.signer_txt,
+            changelog="- CNB mirror enabled",
+        )
+
+        gh_feed = json.loads(outputs["privileged_update_feed"].read_text(encoding="utf-8"))
+        gh_entry = gh_feed["android"]["community-rooted"][0]
+        # Legacy <=154 clients read download_url from GitHub and require GitHub host
+        self.assertTrue(gh_entry["download_url"].startswith("https://github.com/ceozero/eSIM-Matrix/"))
+        # New >=155 clients read download_urls with CNB first and GitHub fallback
+        self.assertEqual(len(gh_entry["download_urls"]), 2)
+        self.assertTrue(gh_entry["download_urls"][0].startswith("https://cnb.cool/ceozero/eSIM-Matrix/-/releases/download/"))
+        self.assertTrue(gh_entry["download_urls"][1].startswith("https://github.com/ceozero/eSIM-Matrix/releases/download/"))
+        self.assertEqual(len(gh_entry["magisk_zip_urls"]), 2)
+        self.assertTrue(gh_entry["magisk_zip_urls"][0].startswith("https://cnb.cool/"))
+
+        cnb_magisk = json.loads(outputs["cnb_magisk_update"].read_text(encoding="utf-8"))
+        self.assertTrue(cnb_magisk["zipUrl"].startswith("https://cnb.cool/ceozero/eSIM-Matrix/-/releases/download/"))
+        self.assertTrue(cnb_magisk["changelog"].startswith("https://cnb.cool/ceozero/eSIM-Matrix/-/releases/download/"))
+
+        cnb_feed = json.loads(outputs["cnb_privileged_update_feed"].read_text(encoding="utf-8"))
+        cnb_entry = cnb_feed["android"]["community-rooted"][0]
+        self.assertTrue(cnb_entry["download_url"].startswith("https://cnb.cool/"))
+        self.assertEqual(cnb_entry["download_urls"], gh_entry["download_urls"])
+        self.assertEqual(cnb_entry["magisk_zip_urls"], gh_entry["magisk_zip_urls"])
+
     def test_extract_changelog_section_matches_full_or_semver_header(self):
         sample = (
             "# Changelog\n\n"

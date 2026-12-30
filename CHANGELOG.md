@@ -2,6 +2,15 @@
 
 All notable changes to **eSIM-Matrix** (formerly eUICC-Nexus, based on upstream NekokoLPA2) are documented in this file.
 
+## [1.4.9+155] - 2026-12-30
+
+### 🌏 CNB 国内双源发版与自动回退 (CNB Primary Mirror + GitHub Fallback)
+- **CI 双源同步发版**：`build-privileged.yml` 新增 CNB 镜像同步与 Release 发布步骤（`scripts/publish_cnb_release.py`），每次自动把 APK、Magisk 模块 zip、`magisk_update.json`、`magisk_changelog.md` 与 `privileged_update_feed.json` 同步上传至 `https://cnb.cool/ceozero/eSIM-Matrix`；同时保留 GitHub Release 完整产物与对旧版客户端（`<=154`）的兼容清单。
+- **默认 CNB 拉取，失败自动回退 GitHub**：
+  - `UpdateService` 按 `[CNB, GitHub]` 顺序检测更新源（单源 8s 超时），CNB 不可达时自动切换 GitHub；
+  - `AppUpdaterPlugin` / `AppUpdateValidation` 放行 `cnb.cool` 及 `*.cnb.cool`（含 `asset.cnb.cool`），下载 APK 与 Magisk 模块包时优先从 CNB 拉取，拉取失败或校验异常时自动回退至 GitHub 重试；
+  - Magisk 模块 `module.prop` 的 `updateJson` 默认切换至 CNB 国内直链，方便面具内无代理一键更新。
+
 ## [1.4.9+154] - 2026-12-30
 
 ### 🔒 彻底根治 TMAPI 单线程 Binder 死锁与 Magisk 缓存不刷新 (Fix TMAPI Single-Thread Deadlock & Android 14 Package Cache)

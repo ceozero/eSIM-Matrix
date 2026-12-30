@@ -124,14 +124,17 @@ class AppUpdaterPlugin :
         result: MethodChannel.Result,
     ) {
         val url = call.argument<String>("url")?.trim()
+        val rawUrls =
+            (call.argument<List<*>>("urls"))?.mapNotNull { it as? String }
+        val candidateUrls = AppUpdateValidation.sanitizeCandidateUrls(url, rawUrls)
         val requestedMode = call.argument<String>("mode")?.trim()?.lowercase() ?: "auto"
         val expectedSha256 = call.argument<String>("expectedSha256")?.trim()
         val targetVersion = call.argument<String>("targetVersion")?.trim() ?: ""
         val targetBuild = (call.argument<Number>("targetBuild"))?.toInt() ?: 0
         val relaunchActivity = call.argument<Boolean>("relaunchActivity") ?: false
 
-        if (!AppUpdateValidation.isAllowedDownloadUrl(url)) {
-            result.error("INVALID_URL", "Download URL is not an allowed GitHub HTTPS URL", null)
+        if (candidateUrls.isEmpty()) {
+            result.error("INVALID_URL", "Download URL is not an allowed CNB/GitHub HTTPS URL", null)
             return
         }
         if (!expectedSha256.isNullOrBlank() && AppUpdateValidation.normalizeSha256(expectedSha256) == null) {
@@ -147,12 +150,13 @@ class AppUpdaterPlugin :
             return
         }
 
+        val firstMirror = AppUpdateValidation.describeMirrorHost(candidateUrls.first())
         state =
             UpdateJobState(
                 phase = "downloading",
                 mode = requestedMode,
                 progress = 0.0,
-                message = "准备下载更新包…",
+                message = "准备从 $firstMirror 下载更新包…",
                 targetVersion = targetVersion,
                 targetBuild = targetBuild,
                 updatedAtMillis = System.currentTimeMillis(),
@@ -163,7 +167,7 @@ class AppUpdaterPlugin :
             try {
                 runUpdateJob(
                     ctx = ctx,
-                    url = url!!,
+                    candidateUrls = candidateUrls,
                     requestedMode = requestedMode,
                     expectedSha256 = expectedSha256,
                     targetVersion = targetVersion,
@@ -187,7 +191,7 @@ class AppUpdaterPlugin :
 
     private fun runUpdateJob(
         ctx: Context,
-        url: String,
+        candidateUrls: List<String>,
         requestedMode: String,
         expectedSha256: String?,
         targetVersion: String,
@@ -227,33 +231,57 @@ class AppUpdaterPlugin :
         val dir = File(ctx.cacheDir, "app_updates").apply { mkdirs() }
         val fileName = if (effectiveMode == "magisk_module") "module.zip" else "update.apk"
         val targetFile = File(dir, fileName)
-        if (targetFile.exists()) targetFile.delete()
 
-        state =
-            state.copy(
-                phase = "downloading",
-                progress = 0.0,
-                downloadedBytes = 0L,
-                totalBytes = -1L,
-                message = "正在下载更新包…",
-                updatedAtMillis = System.currentTimeMillis(),
-            )
-        val actualSha256 = downloadFile(url, targetFile)
-
-        state =
-            state.copy(
-                phase = "verifying",
-                progress = 1.0,
-                message = "正在校验完整性与签名…",
-                updatedAtMillis = System.currentTimeMillis(),
-            )
-        if (!AppUpdateValidation.isPlausiblePackageSize(targetFile.length())) {
-            targetFile.delete()
-            throw IllegalStateException("下载文件大小异常（${targetFile.length()} 字节）")
+        var lastDownloadError: Throwable? = null
+        var downloadedOk = false
+        for (index in candidateUrls.indices) {
+            val currentUrl = candidateUrls[index]
+            val sourceLabel = AppUpdateValidation.describeMirrorHost(currentUrl)
+            if (targetFile.exists()) targetFile.delete()
+            state =
+                state.copy(
+                    phase = "downloading",
+                    progress = 0.0,
+                    downloadedBytes = 0L,
+                    totalBytes = -1L,
+                    message = "正在从 $sourceLabel 下载更新包…",
+                    updatedAtMillis = System.currentTimeMillis(),
+                )
+            try {
+                val actualSha256 = downloadFile(currentUrl, targetFile, sourceLabel)
+                state =
+                    state.copy(
+                        phase = "verifying",
+                        progress = 1.0,
+                        message = "正在校验完整性与签名…",
+                        updatedAtMillis = System.currentTimeMillis(),
+                    )
+                if (!AppUpdateValidation.isPlausiblePackageSize(targetFile.length())) {
+                    throw IllegalStateException("下载文件大小异常（${targetFile.length()} 字节）")
+                }
+                if (!AppUpdateValidation.matchesExpectedSha256(actualSha256, expectedSha256)) {
+                    throw IllegalStateException("SHA-256 校验失败，文件可能已损坏")
+                }
+                downloadedOk = true
+                break
+            } catch (e: Throwable) {
+                targetFile.delete()
+                lastDownloadError = e
+                Log.w(TAG, "Download from $sourceLabel ($currentUrl) failed: ${e.message}")
+                if (index + 1 < candidateUrls.size) {
+                    val nextLabel = AppUpdateValidation.describeMirrorHost(candidateUrls[index + 1])
+                    state =
+                        state.copy(
+                            phase = "downloading",
+                            progress = 0.0,
+                            message = "$sourceLabel 拉取失败，正在自动回退至 $nextLabel 重试…",
+                            updatedAtMillis = System.currentTimeMillis(),
+                        )
+                }
+            }
         }
-        if (!AppUpdateValidation.matchesExpectedSha256(actualSha256, expectedSha256)) {
-            targetFile.delete()
-            throw IllegalStateException("SHA-256 校验失败，文件可能已损坏")
+        if (!downloadedOk) {
+            throw lastDownloadError ?: IllegalStateException("所有更新源均下载失败")
         }
 
         val installedSigners = installedSignerSha256s(ctx)
@@ -303,7 +331,7 @@ class AppUpdaterPlugin :
         }
     }
 
-    private fun downloadFile(url: String, target: File): String {
+    private fun downloadFile(url: String, target: File, sourceLabel: String): String {
         var current = url
         var hops = 0
         while (true) {
@@ -313,7 +341,7 @@ class AppUpdaterPlugin :
             val connection =
                 (URL(current).openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = false
-                    connectTimeout = 20_000
+                    connectTimeout = 15_000
                     readTimeout = 90_000
                     setRequestProperty("User-Agent", "eSIM-Matrix-Updater")
                 }
@@ -366,9 +394,9 @@ class AppUpdaterPlugin :
                                 val msg =
                                     if (totalBytes > 0) {
                                         val mbTotal = "%.1f".format(totalBytes / (1024.0 * 1024.0))
-                                        "正在下载：$mbDone / $mbTotal MB"
+                                        "正在从 $sourceLabel 下载：$mbDone / $mbTotal MB"
                                     } else {
-                                        "正在下载：$mbDone MB"
+                                        "正在从 $sourceLabel 下载：$mbDone MB"
                                     }
                                 state =
                                     state.copy(

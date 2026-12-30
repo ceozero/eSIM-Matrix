@@ -22,6 +22,7 @@ concurrency:
 
 env:
   ANDROID_ARTIFACT_PREFIX: io.github.hg552.esimmatrix.privileged
+  CNB_REPO: ceozero/eSIM-Matrix
   FLUTTER_VERSION: 3.47.2
 
 jobs:
@@ -62,23 +63,29 @@ jobs:
       - name: Build Privileged APK (single clean reproducible pass)
         run: |
           python3 scripts/reproduce_community.py --variant privileged --output build/reproduced
-          mkdir -p dist
+          mkdir -p dist dist_cnb
           APK="build/reproduced/community.apk"
-          APK_OUT="dist/${ANDROID_ARTIFACT_PREFIX}-${{ steps.meta.outputs.version_clean }}-arm64-v8a.apk"
-          ZIP_OUT="dist/${ANDROID_ARTIFACT_PREFIX}-${{ steps.meta.outputs.version_clean }}-magisk.zip"
+          APK_NAME="${ANDROID_ARTIFACT_PREFIX}-${{ steps.meta.outputs.version_clean }}-arm64-v8a.apk"
+          ZIP_NAME="${ANDROID_ARTIFACT_PREFIX}-${{ steps.meta.outputs.version_clean }}-magisk.zip"
+          APK_OUT="dist/${APK_NAME}"
+          ZIP_OUT="dist/${ZIP_NAME}"
           cp "$APK" "$APK_OUT"
           python3 scripts/package_rooted_android.py \
             --apk "$APK" \
             --output "$ZIP_OUT" \
             --version "${{ steps.meta.outputs.version }}" \
-            --update-json-url "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/magisk_update.json"
+            --update-json-url "https://cnb.cool/${CNB_REPO}/-/releases/latest/download/magisk_update.json"
+          cp "$APK_OUT" "dist_cnb/${APK_NAME}"
+          cp "$ZIP_OUT" "dist_cnb/${ZIP_NAME}"
           python3 scripts/generate_privileged_update_feeds.py \
             --apk "$APK_OUT" \
             --magisk-zip "$ZIP_OUT" \
             --version "${{ steps.meta.outputs.version }}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --signer-file "build/reproduced/signer.txt" \
-            --out-dir "dist"
+            --cnb-repo "${CNB_REPO}" \
+            --out-dir "dist" \
+            --cnb-out-dir "dist_cnb" \
+            --signer-file "build/reproduced/signer.txt"
 
       - name: Run Android Kotlin relay unit tests
         run: |
@@ -107,3 +114,36 @@ jobs:
               --title "eSIM-Matrix $tag_name" \
               --notes "$release_notes"
           fi
+
+      - name: Mirror commit/tag & publish Release to CNB (cnb.cool)
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_USER: ${{ secrets.CNB_USER || vars.CNB_USER || 'cnb' }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CNB_TOKEN}" ]; then
+            echo "CNB_TOKEN is not configured; skipping CNB release publication."
+            exit 0
+          fi
+
+          tag_name="v$VERSION"
+          release_notes="$(awk -v ver="[$VERSION]" 'index($0, "## " ver) == 1 {p=1; next} p && /^## \[/ {p=0} p' CHANGELOG.md | sed '/^$/d' | head -n 30)"
+          if [ -z "$release_notes" ]; then
+            release_notes="Automated privileged rooted build for eSIM-Matrix v$VERSION (commit ${GITHUB_SHA:0:7})."
+          fi
+
+          cnb_auth="$(printf '%s:%s' "${CNB_USER}" "${CNB_TOKEN}" | base64 | tr -d '\r\n')"
+          echo "::add-mask::${cnb_auth}"
+          GIT_TERMINAL_PROMPT=0 git -c "http.extraheader=Authorization: Basic ${cnb_auth}" \
+            push "https://cnb.cool/${CNB_REPO}.git" "HEAD:refs/heads/main" --force
+          GIT_TERMINAL_PROMPT=0 git -c "http.extraheader=Authorization: Basic ${cnb_auth}" \
+            push "https://cnb.cool/${CNB_REPO}.git" "HEAD:refs/tags/${tag_name}" --force
+
+          python3 scripts/publish_cnb_release.py \
+            --repo "${CNB_REPO}" \
+            --tag "${tag_name}" \
+            --target "${GITHUB_SHA}" \
+            --title "eSIM-Matrix ${tag_name}" \
+            --notes "${release_notes}" \
+            --dir "dist_cnb"

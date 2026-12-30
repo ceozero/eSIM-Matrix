@@ -11,9 +11,13 @@ internal object AppUpdateValidation {
     const val MODULE_APK_ENTRY =
         "system/priv-app/io.github.hg552.esimmatrix.privileged/NekokoLPA.apk"
 
-    /** Hosts release downloads and redirect hops may contact. */
+    /** Exact hosts release downloads and redirect hops may contact. */
     val ALLOWED_HOSTS: Set<String> =
         setOf(
+            "cnb.cool",
+            "asset.cnb.cool",
+            "assets.cnb.cool",
+            "api.cnb.cool",
             "github.com",
             "objects.githubusercontent.com",
             "release-assets.githubusercontent.com",
@@ -29,18 +33,50 @@ internal object AppUpdateValidation {
     private val SHA256_REGEX = Regex("^[0-9a-fA-F]{64}$")
     private val SAFE_PATH_REGEX = Regex("^[A-Za-z0-9_./:-]+$")
 
-    /** Whether [url] is HTTPS targeting an allowlisted GitHub release host. */
-    fun isAllowedDownloadUrl(url: String?): Boolean {
-        if (url.isNullOrBlank()) return false
-        if (!url.startsWith("https://")) return false
+    /** Extracts the lowercase host from an HTTPS URL, rejecting userinfo spoofing. */
+    private fun extractHttpsHost(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        if (!url.startsWith("https://")) return null
         val authority =
             url.removePrefix("https://")
                 .substringBefore('/')
                 .substringBefore('?')
                 .substringBefore('#')
-        if (authority.isEmpty() || authority.contains('@')) return false
-        val host = authority.substringBefore(':').lowercase()
-        return ALLOWED_HOSTS.contains(host)
+        if (authority.isEmpty() || authority.contains('@')) return null
+        return authority.substringBefore(':').lowercase()
+    }
+
+    /** Whether [url] is HTTPS targeting an allowlisted CNB or GitHub release host. */
+    fun isAllowedDownloadUrl(url: String?): Boolean {
+        val host = extractHttpsHost(url) ?: return false
+        return ALLOWED_HOSTS.contains(host) || host.endsWith(".cnb.cool")
+    }
+
+    /**
+     * Builds the ordered, deduplicated list of allowlisted download URLs to try
+     * (CNB primary first, GitHub fallback next).
+     */
+    fun sanitizeCandidateUrls(primaryUrl: String?, urls: List<String>?): List<String> {
+        val out = ArrayList<String>()
+        fun addIfValid(raw: String?) {
+            val trimmed = raw?.trim() ?: return
+            if (isAllowedDownloadUrl(trimmed) && !out.contains(trimmed)) {
+                out.add(trimmed)
+            }
+        }
+        urls?.forEach(::addIfValid)
+        addIfValid(primaryUrl)
+        return out
+    }
+
+    /** Human-readable mirror label for download progress and fallback messages. */
+    fun describeMirrorHost(url: String?): String {
+        val host = extractHttpsHost(url) ?: return "镜像"
+        return when {
+            host == "cnb.cool" || host.endsWith(".cnb.cool") -> "CNB"
+            host == "github.com" || host.endsWith(".githubusercontent.com") -> "GitHub"
+            else -> host
+        }
     }
 
     /** Whether [bytes] is within the plausible APK / Magisk module size range. */

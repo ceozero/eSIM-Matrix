@@ -307,8 +307,10 @@ class AppUpdaterService {
       );
     }
     final isMagisk = mode == 'magisk_module';
-    final url = isMagisk ? update.magiskZipUrl : update.downloadUrl;
-    if (url == null || url.isEmpty) {
+    final urls = isMagisk
+        ? update.effectiveMagiskZipUrls
+        : update.effectiveDownloadUrls;
+    if (urls.isEmpty) {
       throw PlatformException(
         code: 'MISSING_DOWNLOAD_URL',
         message: isMagisk ? '更新源未提供 Magisk 模块包链接' : '更新源未提供 APK 下载链接',
@@ -318,7 +320,8 @@ class AppUpdaterService {
     final map = await _channel.invokeMapMethod<Object?, Object?>(
       'startUpdate',
       <String, Object?>{
-        'url': url,
+        'url': urls.first,
+        'urls': urls,
         'mode': mode,
         if (expectedSha256 != null && expectedSha256.isNotEmpty)
           'expectedSha256': expectedSha256,

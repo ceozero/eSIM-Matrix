@@ -4,4 +4,4 @@ version=v1.0
 versionCode=1
 author=ieb
 description=Systemless install of eSIM-Matrix Rooted as a privileged app.
-updateJson=https://github.com/ceozero/eSIM-Matrix/releases/latest/download/magisk_update.json
+updateJson=https://cnb.cool/ceozero/eSIM-Matrix/-/releases/latest/download/magisk_update.json
