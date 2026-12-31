@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -21,16 +22,41 @@ class RootedModuleTest(unittest.TestCase):
 
     def test_install_path_matches_permissions_and_customizer(self):
         module.package(self.apk, self.output, "2.4.0+600")
+        apk_bytes = self.apk.read_bytes()
+        expected_sha256 = hashlib.sha256(apk_bytes).hexdigest()
         with zipfile.ZipFile(self.output) as archive:
-            self.assertEqual(archive.read(module.APP_PATH), self.apk.read_bytes())
+            self.assertEqual(archive.read(module.APP_PATH), apk_bytes)
+            self.assertEqual(
+                archive.read(module.APK_SHA256_PATH).decode("utf-8"),
+                f"{expected_sha256}\n",
+            )
+            self.assertEqual(
+                archive.read(module.APK_SIZE_PATH).decode("utf-8"),
+                f"{len(apk_bytes)}\n",
+            )
+            names = archive.namelist()
+            self.assertLess(
+                names.index(module.APK_SHA256_PATH),
+                names.index(module.APP_PATH),
+                "apk_sha256 must be extracted before NekokoLPA.apk",
+            )
+            self.assertLess(
+                names.index(module.APK_SIZE_PATH),
+                names.index(module.APP_PATH),
+                "apk_size must be extracted before NekokoLPA.apk",
+            )
             self.assertIn(
                 b'package="io.github.hg552.esimmatrix.privileged"',
                 archive.read(module.PERMISSION_PATH),
             )
+            customizer = archive.read("customize.sh")
             self.assertIn(
                 b"/system/priv-app/io.github.hg552.esimmatrix.privileged",
-                archive.read("customize.sh"),
+                customizer,
             )
+            self.assertIn(b"apk_sha256", customizer)
+            self.assertIn(b"apk_size", customizer)
+            self.assertIn(b"abort ", customizer)
             self.assertIn(b"version=v2.4.0\nversionCode=600", archive.read("module.prop"))
             self.assertEqual(archive.getinfo("customize.sh").external_attr >> 16, 0o100755)
 

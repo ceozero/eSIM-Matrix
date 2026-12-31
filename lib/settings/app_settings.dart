@@ -67,8 +67,8 @@ class AppSettings extends ChangeNotifier {
   AppSettings._internal();
 
   SharedPreferences? _prefs;
-  final String _version = kAppVersion;
-  final String _buildNumber = kAppBuildNumber;
+  String _version = kAppVersion;
+  String _buildNumber = kAppBuildNumber;
   String _packageName = '';
 
   String get version => _version;
@@ -890,9 +890,18 @@ class AppSettings extends ChangeNotifier {
             .map(int.parse),
       );
     try {
-      _packageName = (await PackageInfo.fromPlatform()).packageName;
+      final packageInfo = await PackageInfo.fromPlatform();
+      _packageName = packageInfo.packageName;
+      final pkgVersion = packageInfo.version.trim();
+      if (pkgVersion.isNotEmpty) {
+        _version = pkgVersion;
+      }
+      final pkgBuild = int.tryParse(packageInfo.buildNumber.trim());
+      if (pkgBuild != null && pkgBuild > 0) {
+        _buildNumber = pkgBuild.toString();
+      }
     } catch (_) {
-      // Keep the default package name when package metadata is unavailable.
+      // Keep compile-time defaults when package metadata is unavailable.
     }
     final isNexusBuild = _packageName.endsWith('.nexus');
 

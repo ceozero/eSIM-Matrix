@@ -13,6 +13,8 @@ PERMISSION_PATH = "system/etc/permissions/privapp-permissions-io.github.hg552.es
 DEFAULT_PERMISSION_PATH = (
     "system/etc/default-permissions/default-permissions-io.github.hg552.esimmatrix.xml"
 )
+APK_SHA256_PATH = "apk_sha256"
+APK_SIZE_PATH = "apk_size"
 TEMPLATE_SHA256_PATH = "template_sha256"
 SYSTEM_TEMPLATE_SHA256_PATH = "system/etc/esim_matrix_template_sha256"
 TEMPLATE_HASH_INPUTS = (
@@ -25,6 +27,8 @@ LF_TEXT_FILES = {
     "module.prop",
     "customize.sh",
     "service.sh",
+    APK_SHA256_PATH,
+    APK_SIZE_PATH,
     PERMISSION_PATH,
     DEFAULT_PERMISSION_PATH,
     TEMPLATE_SHA256_PATH,
@@ -85,17 +89,22 @@ def package(
         else:
             prop = prop.rstrip("\r\n") + f"\nupdateJson={update_json_url}\n"
     template_sha256 = compute_template_sha256(template)
+    apk_bytes = Path(apk).read_bytes()
+    apk_sha256 = hashlib.sha256(apk_bytes).hexdigest()
+    apk_size = len(apk_bytes)
     files = {
         "module.prop": prop.replace("\r\n", "\n").encode("utf-8"),
         "customize.sh": _read_lf(template / "customize.sh"),
         "service.sh": _read_lf(template / "service.sh"),
+        APK_SHA256_PATH: f"{apk_sha256}\n".encode("utf-8"),
+        APK_SIZE_PATH: f"{apk_size}\n".encode("utf-8"),
         TEMPLATE_SHA256_PATH: f"{template_sha256}\n".encode("utf-8"),
         SYSTEM_TEMPLATE_SHA256_PATH: f"{template_sha256}\n".encode("utf-8"),
         PERMISSION_PATH: _read_lf(template / "privapp-permissions-io.github.hg552.esimmatrix.xml"),
         DEFAULT_PERMISSION_PATH: _read_lf(
             template / "default-permissions-io.github.hg552.esimmatrix.xml"
         ),
-        APP_PATH: Path(apk).read_bytes(),
+        APP_PATH: apk_bytes,
     }
     for source in (template / "META-INF").rglob("*"):
         if source.is_file():

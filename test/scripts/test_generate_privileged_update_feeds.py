@@ -50,6 +50,14 @@ class PrivilegedUpdateFeedsTest(unittest.TestCase):
             self.assertIn("version=v1.4.8\nversionCode=152\n", prop)
             self.assertIn(f"updateJson={custom_url}", prop)
             self.assertEqual(
+                archive.read(packager.APK_SHA256_PATH).decode("utf-8").strip(),
+                hashlib.sha256(self.apk.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
+                archive.read(packager.APK_SIZE_PATH).decode("utf-8").strip(),
+                str(self.apk.stat().st_size),
+            )
+            self.assertEqual(
                 archive.read(packager.TEMPLATE_SHA256_PATH).decode("utf-8").strip(),
                 expected_hash,
             )

@@ -2,6 +2,19 @@
 
 All notable changes to **eSIM-Matrix** (formerly eUICC-Nexus, based on upstream NekokoLPA2) are documented in this file.
 
+## [1.4.9+158] - 2026-12-31
+
+### 🛡️ Magisk 模块完整性防损坏、修复版本号漂移与发版门禁加固 (Magisk Integrity Guard, Version Sync & Release Gates)
+- **Magisk 模块刷入完整性校验（⚠️ 本版改动了 `magisk_template/customize.sh`，需刷入本版 Magisk 模块 zip 并重启一次）**：
+  - `scripts/package_rooted_android.py` 在模块包中前置写入 `apk_sha256` 与 `apk_size` 元数据；
+  - `magisk_template/customize.sh` 在清理 `package_cache` 前先验证关键文件、APK 字节大小与 SHA-256（无 `sha256sum` 时回退 `unzip -tq`），校验失败立即中止并清理 `$MODPATH`，避免下载损坏或截断的 `/system/priv-app` APK 导致重启后应用与数据被系统清空。
+- **修复版本显示漂移（解决 157 发版但手机显示 `b156` 的问题）**：
+  - 同步 `lib/version.dart` 与 `pubspec.yaml` 至 `1.4.9+158`；
+  - `AppSettings.init()` 启动时使用 `PackageInfo.fromPlatform()` 校准运行时版本号与构建号，确保 App 界面、`:8787` Web 控制台与 `eSIM-Matrix-Hub` 面板显示完全一致。
+- **精简 CI 产物并建立发版门禁**：
+  - 移除 `build-privileged.yml` 中的 `tools/esim-hub` 测试、交叉编译与双源发布步骤（`eSIM-Matrix-Hub` 由独立仓库发布）；
+  - 新增 `RELEASE_RULES.md`、`AGENTS.md` 与 `scripts/release_version.py`（统一升版、一致性检查、提取发版说明与产物核验），并在 `build-privileged.yml` 强制校验版本/日志一致、禁止静默覆盖已发版 Tag、纳入 `test/version_matches_pubspec_test.dart` 与上传前双源产物校验。
+
 ## [1.4.9+157] - 2026-12-31
 
 ### ⚡ 系统特权 INSTALL_PACKAGES 免 Root 静默一键更新 (Privileged Silent Self-Update without Root Grant)

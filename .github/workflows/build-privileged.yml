@@ -9,10 +9,14 @@ on:
       - 'android/**'
       - 'magisk_template/**'
       - 'scripts/**'
-      - 'tools/esim-hub/**'
       - 'pubspec.yaml'
       - '.github/workflows/build-privileged.yml'
   workflow_dispatch:
+    inputs:
+      allow_existing_tag:
+        description: Allow republishing assets to an already-published version tag
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -35,6 +39,35 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Read & validate release version
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          ALLOW_EXISTING_TAG: ${{ inputs.allow_existing_tag || false }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_version.py check
+          version="$(awk '/^version:/ { print $2; exit }' pubspec.yaml)"
+          version_clean="${version//+/-}"
+          tag_name="v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version_clean=$version_clean" >> "$GITHUB_OUTPUT"
+
+          if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ] || [ "${ALLOW_EXISTING_TAG}" != "true" ]; then
+            existing_sha="$(git rev-list -n 1 "refs/tags/${tag_name}" 2>/dev/null || true)"
+            if [ -n "$existing_sha" ] && [ "$existing_sha" != "$GITHUB_SHA" ]; then
+              echo "::error::Release tag ${tag_name} already exists on commit ${existing_sha:0:7} (HEAD is ${GITHUB_SHA:0:7}). Bump version via 'python3 scripts/release_version.py bump' and update CHANGELOG.md before releasing."
+              exit 1
+            fi
+            if gh release view "$tag_name" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              release_target="$(gh release view "$tag_name" --repo "$GITHUB_REPOSITORY" --json targetCommitish -q '.targetCommitish' 2>/dev/null || true)"
+              if [ -n "$release_target" ] && [ "$release_target" != "$GITHUB_SHA" ]; then
+                echo "::error::GitHub Release ${tag_name} already exists for ${release_target} (HEAD is ${GITHUB_SHA}). Bump version via 'python3 scripts/release_version.py bump' before releasing, or dispatch manually with allow_existing_tag=true."
+                exit 1
+              fi
+            fi
+          fi
+
       - uses: actions/setup-java@v4
         with:
           distribution: zulu
@@ -46,24 +79,11 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24.x'
-          cache-dependency-path: tools/esim-hub/go.sum
-
-      - name: Read version
-        id: meta
-        run: |
-          version="$(awk '/^version:/ { print $2; exit }' pubspec.yaml)"
-          version_clean="${version//+/-}"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "version_clean=$version_clean" >> "$GITHUB_OUTPUT"
-
       - name: Analyze and run gateway unit tests
         run: |
           flutter pub get
-          dart analyze lib/services/remote_gateway_service.dart lib/services/remote_profile_controller.dart lib/services/sms_relay_service.dart lib/services/update_service.dart lib/services/app_updater_service.dart lib/utils/update_utils.dart lib/pages/sms_relay_page.dart lib/adapter/telephony/telephony_adapter.dart
-          flutter test test/services/remote_gateway_dashboard_test.dart test/services/remote_gateway_service_test.dart test/services/sms_relay_service_test.dart test/services/update_feed_test.dart test/services/update_feed_selection_test.dart test/services/app_updater_service_test.dart
+          dart analyze lib/version.dart lib/services/remote_gateway_service.dart lib/services/remote_profile_controller.dart lib/services/sms_relay_service.dart lib/services/update_service.dart lib/services/app_updater_service.dart lib/utils/update_utils.dart lib/pages/sms_relay_page.dart lib/adapter/telephony/telephony_adapter.dart
+          flutter test test/version_matches_pubspec_test.dart test/services/remote_gateway_dashboard_test.dart test/services/remote_gateway_service_test.dart test/services/sms_relay_service_test.dart test/services/update_feed_test.dart test/services/update_feed_selection_test.dart test/services/app_updater_service_test.dart
           python3 -m unittest discover -s test/scripts -p 'test_*.py'
 
       - name: Build Privileged APK (single clean reproducible pass)
@@ -93,21 +113,12 @@ jobs:
             --cnb-out-dir "dist_cnb" \
             --signer-file "build/reproduced/signer.txt"
 
-      - name: Test and build eSIM-Hub binaries
+      - name: Verify built release artifacts
         run: |
-          set -euo pipefail
-          cd tools/esim-hub
-          go test -v ./...
-          ver="${{ steps.meta.outputs.version_clean }}"
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o "../../dist/esim-hub-${ver}-windows-amd64.exe" .
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "../../dist/esim-hub-${ver}-linux-amd64" .
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "../../dist/esim-hub-${ver}-darwin-arm64" .
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "../../dist/esim-hub-${ver}-darwin-amd64" .
-          cp "../../dist/esim-hub-${ver}-windows-amd64.exe" \
-             "../../dist/esim-hub-${ver}-linux-amd64" \
-             "../../dist/esim-hub-${ver}-darwin-arm64" \
-             "../../dist/esim-hub-${ver}-darwin-amd64" \
-             ../../dist_cnb/
+          python3 scripts/release_version.py verify-artifacts \
+            --dist dist \
+            --cnb-dist dist_cnb \
+            --prefix "${ANDROID_ARTIFACT_PREFIX}"
 
       - name: Run Android Kotlin relay unit tests
         run: |
@@ -122,13 +133,13 @@ jobs:
         run: |
           set -euo pipefail
           tag_name="v$VERSION"
-          release_notes="$(awk -v ver="[$VERSION]" 'index($0, "## " ver) == 1 {p=1; next} p && /^## \[/ {p=0} p' CHANGELOG.md | sed '/^$/d' | head -n 30)"
-          if [ -z "$release_notes" ]; then
-            release_notes="Automated privileged rooted build for eSIM-Matrix v$VERSION (commit ${GITHUB_SHA:0:7})."
-          fi
+          release_notes="$(python3 scripts/release_version.py notes)"
 
           if gh release view "$tag_name" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag_name" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$tag_name" --repo "$GITHUB_REPOSITORY" \
+              --title "eSIM-Matrix $tag_name" \
+              --notes "$release_notes"
           else
             gh release create "$tag_name" dist/* \
               --repo "$GITHUB_REPOSITORY" \
@@ -150,10 +161,7 @@ jobs:
           fi
 
           tag_name="v$VERSION"
-          release_notes="$(awk -v ver="[$VERSION]" 'index($0, "## " ver) == 1 {p=1; next} p && /^## \[/ {p=0} p' CHANGELOG.md | sed '/^$/d' | head -n 30)"
-          if [ -z "$release_notes" ]; then
-            release_notes="Automated privileged rooted build for eSIM-Matrix v$VERSION (commit ${GITHUB_SHA:0:7})."
-          fi
+          release_notes="$(python3 scripts/release_version.py notes)"
 
           cnb_auth="$(printf '%s:%s' "${CNB_USER}" "${CNB_TOKEN}" | base64 | tr -d '\r\n')"
           echo "::add-mask::${cnb_auth}"
