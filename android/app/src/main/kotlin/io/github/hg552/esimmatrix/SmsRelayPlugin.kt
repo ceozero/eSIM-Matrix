@@ -27,6 +27,9 @@ class SmsRelayPlugin :
         private val networkExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "sms-relay-network").apply { isDaemon = true }
         }
+        private val smsSendExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "sms-relay-outbound").apply { isDaemon = true }
+        }
         private val barkExecutor = java.util.concurrent.ThreadPoolExecutor(
             1,
             2,
@@ -45,7 +48,7 @@ class SmsRelayPlugin :
     private var activityBinding: ActivityPluginBinding? = null
     private var methodChannel: MethodChannel? = null
     private var pendingPermissionResult: MethodChannel.Result? = null
-    private var pendingPermissionRequiresCall: Boolean = false
+    private var pendingPermissionTarget: String = Manifest.permission.RECEIVE_SMS
 
     private val permissionResultListener =
         object : PluginRegistry.RequestPermissionsResultListener {
@@ -55,18 +58,14 @@ class SmsRelayPlugin :
                 grantResults: IntArray,
             ): Boolean {
                 if (requestCode != REQUEST_SMS_PERMISSION) return false
-                val targetPerm = if (pendingPermissionRequiresCall) {
-                    Manifest.permission.READ_PHONE_STATE
-                } else {
-                    Manifest.permission.RECEIVE_SMS
-                }
+                val targetPerm = pendingPermissionTarget
                 val idx = permissions.indexOf(targetPerm)
                 val granted = if (idx >= 0 && idx < grantResults.size) {
                     grantResults[idx] == PackageManager.PERMISSION_GRANTED
                 } else {
                     grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
                 }
-                pendingPermissionRequiresCall = false
+                pendingPermissionTarget = Manifest.permission.RECEIVE_SMS
                 pendingPermissionResult?.success(granted)
                 pendingPermissionResult = null
                 return true
@@ -84,8 +83,10 @@ class SmsRelayPlugin :
         when (call.method) {
             "isAvailable" -> result.success(isAvailable())
             "hasPermission" -> result.success(hasSmsPermission())
+            "hasSendSmsPermission" -> result.success(hasSendSmsPermission())
             "hasCallPermission" -> result.success(hasCallPermission())
             "requestPermission" -> requestPermission(call, result)
+            "sendSms" -> sendSms(call, result)
             "loadConfiguration" -> loadConfiguration(result)
             "saveConfiguration" -> saveConfiguration(call, result)
             "saveBarkConfiguration" -> saveBarkConfiguration(call, result)
@@ -183,14 +184,24 @@ class SmsRelayPlugin :
                 PackageManager.PERMISSION_GRANTED
     }
 
+    private fun hasSendSmsPermission(): Boolean {
+        val context = appContext ?: return false
+        return isGatewayAvailable() &&
+            context.checkSelfPermission(Manifest.permission.SEND_SMS) ==
+                PackageManager.PERMISSION_GRANTED
+    }
+
     private fun requestPermission(call: MethodCall, result: MethodChannel.Result) {
         if (!isAvailable()) {
             result.error("unsupported", "SMS relay is not included in this app variant", null)
             return
         }
         val requireCall = call.argument<Boolean>("requireCall") == true
-        val requireSms = call.argument<Boolean>("requireSms") ?: !requireCall
-        val alreadySatisfied = (!requireSms || hasSmsPermission()) && (!requireCall || hasCallPermission())
+        val requireSendSms = call.argument<Boolean>("requireSendSms") == true
+        val requireSms = call.argument<Boolean>("requireSms") ?: (!requireCall && !requireSendSms)
+        val alreadySatisfied = (!requireSms || hasSmsPermission()) &&
+            (!requireCall || hasCallPermission()) &&
+            (!requireSendSms || hasSendSmsPermission())
         if (alreadySatisfied) {
             result.success(true)
             return
@@ -204,13 +215,18 @@ class SmsRelayPlugin :
             result.error("permission_request_pending", "A permission request is already active", null)
             return
         }
-        pendingPermissionRequiresCall = requireCall && !requireSms
+        pendingPermissionTarget = when {
+            requireSendSms && !requireSms -> Manifest.permission.SEND_SMS
+            requireCall && !requireSms -> Manifest.permission.READ_PHONE_STATE
+            else -> Manifest.permission.RECEIVE_SMS
+        }
         pendingPermissionResult = result
         val perms = mutableListOf(
             Manifest.permission.RECEIVE_SMS,
             Manifest.permission.READ_SMS,
         )
         if (isGatewayAvailable()) {
+            perms.add(Manifest.permission.SEND_SMS)
             perms.add(Manifest.permission.READ_PHONE_STATE)
             perms.add(Manifest.permission.READ_CALL_LOG)
         }
@@ -221,6 +237,226 @@ class SmsRelayPlugin :
             perms.toTypedArray(),
             REQUEST_SMS_PERMISSION,
         )
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun sendSms(call: MethodCall, result: MethodChannel.Result) {
+        if (!isGatewayAvailable()) {
+            result.error("unsupported", "Outbound SMS is not included in this app variant", null)
+            return
+        }
+        val context = appContext ?: run {
+            result.error("unavailable", "SMS relay is not ready", null)
+            return
+        }
+        if (!hasSendSmsPermission()) {
+            result.error("send_sms_permission_required", "SEND_SMS permission is not granted", null)
+            return
+        }
+        val rawTo = call.argument<String>("to")?.trim().orEmpty()
+        val normalizedTo = rawTo.replace(Regex("[\\s()\\-]+"), "")
+        if (!normalizedTo.matches(Regex("^\\+?[0-9]{3,24}$"))) {
+            result.error("invalid_recipient", "Invalid recipient phone number", null)
+            return
+        }
+        val text = call.argument<String>("text")?.trim().orEmpty()
+        if (text.isEmpty() || text.length > 500) {
+            result.error("invalid_sms_body", "SMS text must be 1..500 characters", null)
+            return
+        }
+        val requestedSubId = call.argument<Number>("subscriptionId")?.toInt()
+        val requestedSlotIndex = call.argument<Number>("slotIndex")?.toInt()
+
+        var resolvedSubId = android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID
+        var resolvedSlotIndex: Int? = null
+        var resolvedCarrier: String? = null
+
+        val activeSubs = if (hasCallPermission()) {
+            runCatching {
+                context.getSystemService(android.telephony.SubscriptionManager::class.java)
+                    ?.activeSubscriptionInfoList
+                    .orEmpty()
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        when {
+            requestedSubId != null && requestedSubId >= 0 -> {
+                val match = activeSubs.firstOrNull { it.subscriptionId == requestedSubId }
+                resolvedSubId = requestedSubId
+                resolvedSlotIndex = match?.simSlotIndex
+                resolvedCarrier = match?.carrierName?.toString()?.takeIf(String::isNotBlank)
+            }
+            requestedSlotIndex != null && requestedSlotIndex >= 0 -> {
+                if (activeSubs.isNotEmpty()) {
+                    val match = activeSubs.firstOrNull { it.simSlotIndex == requestedSlotIndex }
+                    if (match == null) {
+                        result.error(
+                            "subscription_not_ready",
+                            "No active SIM subscription on slot ${requestedSlotIndex + 1}",
+                            null,
+                        )
+                        return
+                    }
+                    resolvedSubId = match.subscriptionId
+                    resolvedSlotIndex = match.simSlotIndex
+                    resolvedCarrier = match.carrierName?.toString()?.takeIf(String::isNotBlank)
+                }
+            }
+        }
+        if (resolvedSubId == android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            val single = if (activeSubs.size == 1) activeSubs.single() else null
+            if (single != null) {
+                resolvedSubId = single.subscriptionId
+                resolvedSlotIndex = single.simSlotIndex
+                resolvedCarrier = single.carrierName?.toString()?.takeIf(String::isNotBlank)
+            } else {
+                val defSub = android.telephony.SmsManager.getDefaultSmsSubscriptionId()
+                if (defSub != android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                    val match = activeSubs.firstOrNull { it.subscriptionId == defSub }
+                    resolvedSubId = defSub
+                    resolvedSlotIndex = match?.simSlotIndex
+                    resolvedCarrier = match?.carrierName?.toString()?.takeIf(String::isNotBlank)
+                } else if (activeSubs.isNotEmpty()) {
+                    val first = activeSubs.first()
+                    resolvedSubId = first.subscriptionId
+                    resolvedSlotIndex = first.simSlotIndex
+                    resolvedCarrier = first.carrierName?.toString()?.takeIf(String::isNotBlank)
+                }
+            }
+        }
+        if (resolvedSubId == android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+            result.error("subscription_not_found", "No active SIM subscription available to send SMS", null)
+            return
+        }
+
+        @Suppress("DEPRECATION")
+        val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            context.getSystemService(android.telephony.SmsManager::class.java)
+                ?.createForSubscriptionId(resolvedSubId)
+                ?: android.telephony.SmsManager.getSmsManagerForSubscriptionId(resolvedSubId)
+        } else {
+            android.telephony.SmsManager.getSmsManagerForSubscriptionId(resolvedSubId)
+        }
+        if (smsManager == null) {
+            result.error("sms_manager_unavailable", "SmsManager is unavailable", null)
+            return
+        }
+
+        try {
+            smsSendExecutor.execute {
+                val parts = runCatching { smsManager.divideMessage(text) }
+                    .getOrNull()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: arrayListOf(text)
+                val action = "io.github.hg552.esimmatrix.SMS_SENT.${java.util.UUID.randomUUID()}"
+                val latch = java.util.concurrent.CountDownLatch(parts.size)
+                val firstError = java.util.concurrent.atomic.AtomicReference<String?>(null)
+                val seenParts = java.util.Collections.synchronizedSet(mutableSetOf<Int>())
+
+                val receiver = object : android.content.BroadcastReceiver() {
+                    override fun onReceive(ctx: Context?, intent: Intent?) {
+                        val idx = intent?.getIntExtra("part", 0) ?: 0
+                        if (!seenParts.add(idx)) return
+                        if (resultCode != Activity.RESULT_OK) {
+                            val code = when (resultCode) {
+                                android.telephony.SmsManager.RESULT_ERROR_NO_SERVICE -> "sms_no_service"
+                                android.telephony.SmsManager.RESULT_ERROR_RADIO_OFF -> "sms_radio_off"
+                                android.telephony.SmsManager.RESULT_ERROR_LIMIT_EXCEEDED -> "sms_limit_exceeded"
+                                android.telephony.SmsManager.RESULT_ERROR_FDN_CHECK_FAILURE,
+                                android.telephony.SmsManager.RESULT_ERROR_SHORT_CODE_NOT_ALLOWED,
+                                android.telephony.SmsManager.RESULT_ERROR_SHORT_CODE_NEVER_ALLOWED,
+                                -> "sms_blocked"
+                                else -> "sms_send_failed_$resultCode"
+                            }
+                            firstError.compareAndSet(null, code)
+                        }
+                        latch.countDown()
+                    }
+                }
+
+                val filter = android.content.IntentFilter(action)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    @Suppress("UnspecifiedRegisterReceiverFlag")
+                    context.registerReceiver(receiver, filter)
+                }
+
+                try {
+                    val sentIntents = ArrayList<android.app.PendingIntent>(parts.size)
+                    for (i in parts.indices) {
+                        val sentIntent = android.content.Intent(action)
+                            .setPackage(context.packageName)
+                            .putExtra("part", i)
+                        val pi = android.app.PendingIntent.getBroadcast(
+                            context,
+                            i,
+                            sentIntent,
+                            android.app.PendingIntent.FLAG_IMMUTABLE or
+                                android.app.PendingIntent.FLAG_UPDATE_CURRENT,
+                        )
+                        sentIntents.add(pi)
+                    }
+                    if (parts.size == 1) {
+                        smsManager.sendTextMessage(
+                            normalizedTo,
+                            null,
+                            parts[0],
+                            sentIntents[0],
+                            null,
+                        )
+                    } else {
+                        smsManager.sendMultipartTextMessage(
+                            normalizedTo,
+                            null,
+                            parts,
+                            sentIntents,
+                            null,
+                        )
+                    }
+                    val finished = latch.await(28L, java.util.concurrent.TimeUnit.SECONDS)
+                    val errCode = firstError.get()
+                    Handler(Looper.getMainLooper()).post {
+                        when {
+                            !finished -> result.error(
+                                "sms_send_timeout",
+                                "Timed out waiting for cellular SMS center acknowledgement",
+                                null,
+                            )
+                            errCode != null -> result.error(
+                                errCode,
+                                "Cellular network rejected outbound SMS ($errCode)",
+                                null,
+                            )
+                            else -> result.success(
+                                mapOf(
+                                    "sent" to true,
+                                    "to" to normalizedTo,
+                                    "subscriptionId" to resolvedSubId,
+                                    "slotIndex" to resolvedSlotIndex,
+                                    "carrierName" to resolvedCarrier,
+                                    "parts" to parts.size,
+                                ),
+                            )
+                        }
+                    }
+                } catch (e: SecurityException) {
+                    Handler(Looper.getMainLooper()).post {
+                        result.error("send_sms_permission_required", e.message, null)
+                    }
+                } catch (e: Exception) {
+                    Handler(Looper.getMainLooper()).post {
+                        result.error("sms_dispatch_failed", e.message, null)
+                    }
+                } finally {
+                    runCatching { context.unregisterReceiver(receiver) }
+                }
+            }
+        } catch (_: Exception) {
+            result.error("queue_unavailable", "SMS request could not be queued", null)
+        }
     }
 
     private fun loadConfiguration(result: MethodChannel.Result) {
@@ -256,6 +492,7 @@ class SmsRelayPlugin :
                     "barkLastDeliveryError" to settings.barkLastDeliveryError,
                     "gatewayAvailable" to isGatewayAvailable(),
                     "hasSmsPermission" to hasSmsPermission(),
+                    "hasSendSmsPermission" to hasSendSmsPermission(),
                     "hasCallPermission" to hasCallPermission(),
                 ),
             )

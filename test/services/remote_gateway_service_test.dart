@@ -655,6 +655,94 @@ void main() {
       await service.stop();
       expect(service.isBarkHealthMonitorRunning, isFalse);
     });
+
+    test('keepalive rule with smsEnabled dispatches outbound SMS after roaming registration', () async {
+      final smsRelay = FakeSmsRelay();
+      final mockProfiles = MockProfileControl(profiles: [
+        const RemoteProfileEntry(
+          iccid: '8901000000000000001',
+          rawIccid: '8901000000000000001',
+          alias: 'China Main (+86)',
+          enabled: true,
+        ),
+        const RemoteProfileEntry(
+          iccid: '8944000000000000002',
+          rawIccid: '8944000000000000002',
+          alias: 'giffgaff UK (+44)',
+          enabled: false,
+        ),
+      ]);
+      service = RemoteGatewayService(
+        smsRelay: smsRelay,
+        profiles: mockProfiles,
+        keepAliveSmsSettleDelay: Duration.zero,
+      );
+      await service.start();
+      await service.setDefaultProfile();
+
+      final saved = await service.setKeepAliveRule(
+        '8944000000000000002',
+        intervalDays: 150,
+        dwellSeconds: 180,
+        smsEnabled: true,
+        smsRecipient: '+44 7700 900123',
+        smsBody: 'giffgaff keepalive',
+      );
+      expect(saved['smsEnabled'], isTrue);
+      expect(saved['smsRecipient'], '+447700900123');
+
+      final runRes = await service.runKeepAliveNow('8944000000000000002');
+      expect(runRes['state'], 'waiting_for_service');
+      expect(runRes['smsScheduled'], isTrue);
+      expect(smsRelay.sentSmsCalls, isEmpty);
+
+      mockProfiles.emitNetwork(
+        const NetworkStatusUpdate(
+          error: null,
+          subscriptions: [
+            NetworkStatusSubscription(
+              subscriptionId: 7,
+              slotIndex: 1,
+              displayName: 'giffgaff',
+              carrierName: 'O2 - UK',
+              serviceState: 0,
+              roaming: true,
+              signalDbm: -82,
+              signalLevel: 3,
+              error: null,
+            ),
+          ],
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(smsRelay.sentSmsCalls.length, 1);
+      expect(smsRelay.sentSmsCalls.single['to'], '+447700900123');
+      expect(smsRelay.sentSmsCalls.single['text'], 'giffgaff keepalive');
+      expect(smsRelay.sentSmsCalls.single['subscriptionId'], 7);
+
+      final rulesAfter = await service.listKeepAliveRules();
+      expect(rulesAfter.single['lastSmsSentAtMillis'], isNotNull);
+      expect(rulesAfter.single['lastSmsError'], isNull);
+
+      // Also test bot command /send_sms and /keepalive with sms flags
+      final botReply = await service.handleTelegramUpdateForTesting(
+        {
+          'update_id': 10,
+          'message': {
+            'message_id': 1,
+            'from': {'id': 'local', 'is_bot': false, 'first_name': 'Hub'},
+            'chat': {'id': 'local', 'type': 'private'},
+            'text': '/send_sms +85261234567 Hello world',
+          },
+        },
+        'local',
+      );
+      expect('${botReply?['text']}', contains('短信已通过当前激活卡发出'));
+      expect(smsRelay.sentSmsCalls.length, 2);
+      expect(smsRelay.sentSmsCalls.last['to'], '+85261234567');
+      expect(smsRelay.sentSmsCalls.last['text'], 'Hello world');
+    });
   });
 }
 
@@ -670,6 +758,7 @@ class FakeSmsRelay extends SmsRelayService {
   final bool barkKeyConfigured;
   int startGatewayCalls = 0;
   final List<Map<String, Object?>> barkCalls = <Map<String, Object?>>[];
+  final List<Map<String, Object?>> sentSmsCalls = <Map<String, Object?>>[];
   DeviceHealthStatus nextHealth = const DeviceHealthStatus(
     batteryPercent: 96,
     charging: true,
@@ -720,6 +809,26 @@ class FakeSmsRelay extends SmsRelayService {
   Future<void> cancelGatewayRevert() async {}
   @override
   Future<int> retryFailedHistory({String? id}) async => 1;
+  @override
+  Future<Map<String, Object?>> sendSms({
+    required String to,
+    required String text,
+    int? subscriptionId,
+    int? slotIndex,
+  }) async {
+    sentSmsCalls.add({
+      'to': to,
+      'text': text,
+      'subscriptionId': subscriptionId,
+      'slotIndex': slotIndex,
+    });
+    return {
+      'sent': true,
+      'to': to,
+      'subscriptionId': subscriptionId ?? 1,
+      'slotIndex': slotIndex ?? 0,
+    };
+  }
   @override
   Future<DeviceHealthStatus> getDeviceHealth() async => nextHealth;
   @override

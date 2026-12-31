@@ -6,7 +6,7 @@ MODDIR="${0%/*}"
 PKG="io.github.hg552.esimmatrix.privileged"
 MARKER="$MODDIR/.perms_initialized"
 LOGFILE="$MODDIR/service.log"
-RESTRICTED_PERMS="android.permission.RECEIVE_SMS android.permission.READ_SMS android.permission.READ_CALL_LOG"
+RESTRICTED_PERMS="android.permission.RECEIVE_SMS android.permission.READ_SMS android.permission.SEND_SMS android.permission.READ_CALL_LOG"
 ALL_RUNTIME_PERMS="$RESTRICTED_PERMS android.permission.READ_PHONE_STATE android.permission.POST_NOTIFICATIONS android.permission.ACCESS_FINE_LOCATION android.permission.ACCESS_COARSE_LOCATION android.permission.CAMERA android.permission.BLUETOOTH_CONNECT android.permission.BLUETOOTH_SCAN"
 
 log_msg() {
@@ -41,7 +41,7 @@ log_msg() {
   PKG_DUMP="$(dumpsys package "$PKG" 2>/dev/null)"
   NEEDS_UNRESTRICT=0
   for p in $RESTRICTED_PERMS; do
-    if printf '%s\n' "$PKG_DUMP" | grep -E "$p:.*APPLY_RESTRICTION" >/dev/null 2>&1; then
+    if printf '%s\n' "$PKG_DUMP" | grep -E "$p:.*(APPLY_RESTRICTION|granted=false)" >/dev/null 2>&1; then
       NEEDS_UNRESTRICT=1
       break
     fi
@@ -58,11 +58,11 @@ log_msg() {
     HELPER_RC=$?
     log_msg "Helper rc=$HELPER_RC output: $HELPER_OUT"
 
-    # Grant the three hard-restricted permissions once allowlisted.
+    # Grant the restricted SMS/call-log permissions once allowlisted.
     for p in $RESTRICTED_PERMS; do
       pm grant --user 0 "$PKG" "$p" >/dev/null 2>&1
     done
-    for op in RECEIVE_SMS READ_SMS READ_CALL_LOG ACCESS_RESTRICTED_SETTINGS; do
+    for op in RECEIVE_SMS READ_SMS SEND_SMS READ_CALL_LOG ACCESS_RESTRICTED_SETTINGS; do
       cmd appops set --user 0 "$PKG" "$op" allow >/dev/null 2>&1
     done
   fi
@@ -75,6 +75,7 @@ log_msg() {
     for op in \
       RECEIVE_SMS \
       READ_SMS \
+      SEND_SMS \
       READ_CALL_LOG \
       ACCESS_RESTRICTED_SETTINGS \
       RUN_IN_BACKGROUND \

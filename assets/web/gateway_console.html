@@ -1113,7 +1113,24 @@
             <button type="button" class="pill-btn" data-ka-days="30">30 天</button>
             <button type="button" class="pill-btn" data-ka-days="60">60 天</button>
             <button type="button" class="pill-btn" data-ka-days="90">90 天</button>
+            <button type="button" class="pill-btn" data-ka-days="150">150 天</button>
             <button type="button" class="pill-btn" data-ka-days="180">180 天</button>
+          </div>
+          <div style="margin-bottom:12px;padding:10px 12px;border:1px solid var(--border);border-radius:10px;">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:600;">
+              <input id="kaSmsEnabledInput" type="checkbox" style="width:auto;margin:0;" />
+              <span>✉️ 驻网成功后同时自动发送 1 条计费短信保号（适用于 giffgaff / VOXI 等）</span>
+            </label>
+            <div class="form-grid" style="margin-top:10px;">
+              <div>
+                <label class="field" for="kaSmsRecipientInput">收信号码（需含国际区号，勿填免费客服号）</label>
+                <input id="kaSmsRecipientInput" placeholder="例如 +447700900123 或 +8613800138000" />
+              </div>
+              <div>
+                <label class="field" for="kaSmsBodyInput">保号短信内容</label>
+                <input id="kaSmsBodyInput" value="Keepalive ping" placeholder="Keepalive ping" />
+              </div>
+            </div>
           </div>
           <div class="actions" style="margin-top:0;">
             <button type="button" class="primary sm" data-act="kaSave">保存保号规则</button>
@@ -2041,6 +2058,8 @@
             `<div class="list-flag">${flag}</div>` +
             `<div class="list-body">` +
               `<div class="list-title"><span>${esc(r.alias || r.iccid)}</span>` +
+                (r.smsEnabled && r.smsRecipient ? `<span class="badge ok">✉️ 短信保号 → ${esc(r.smsRecipient)}</span>` : '') +
+                (r.lastSmsError ? `<span class="badge bad">短信失败: ${esc(r.lastSmsError)}</span>` : '') +
                 (due ? '<span class="badge bad">已到期</span>' : (soon ? '<span class="badge warn">即将到期</span>' : '')) +
               `</div>` +
               `<div class="list-sub">每 <strong>${esc(r.intervalDays)}</strong> 天 · 驻留 <strong>${dwellMin}</strong> 分钟 · 上次 ${esc(fmtEpoch(r.lastRunEpochMillis))} · 下次 ${esc(fmtEpoch(r.nextRunEpochMillis))}</div>` +
@@ -2048,7 +2067,7 @@
           `</div>` +
           `<div class="actions" style="margin:0;">` +
             `<button type="button" class="sm primary" data-act="kaNow" data-profile="${esc(r.iccid)}" data-alias="${esc(r.alias)}">立即执行</button>` +
-            `<button type="button" class="sm" data-act="kaEdit" data-iccid="${esc(r.iccid)}" data-days="${esc(r.intervalDays)}" data-dwell="${dwellMin}">编辑</button>` +
+            `<button type="button" class="sm" data-act="kaEdit" data-iccid="${esc(r.iccid)}" data-days="${esc(r.intervalDays)}" data-dwell="${dwellMin}" data-sms-en="${r.smsEnabled ? '1' : '0'}" data-sms-to="${esc(r.smsRecipient || '')}" data-sms-body="${esc(r.smsBody || '')}">编辑</button>` +
             `<button type="button" class="sm danger" data-act="kaDelete" data-iccid="${esc(r.iccid)}" data-alias="${esc(r.alias || r.iccid)}">删除</button>` +
           `</div>` +
         `</div>`;
@@ -3068,6 +3087,9 @@
       $('#kaProfileSelect').value = btn.dataset.iccid;
       $('#kaIntervalInput').value = btn.dataset.days;
       $('#kaDwellInput').value = btn.dataset.dwell;
+      $('#kaSmsEnabledInput').checked = btn.dataset.smsEn === '1';
+      $('#kaSmsRecipientInput').value = btn.dataset.smsTo || '';
+      $('#kaSmsBodyInput').value = btn.dataset.smsBody || 'Keepalive ping';
       S.dirty.ka = true;
       $('#kaForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
       return;
@@ -3081,7 +3103,18 @@
       if (!profile) throw new Error('profile_required');
       const intervalDays = parseInt($('#kaIntervalInput').value || '90', 10);
       const dwellMin = Math.max(1, Math.min(30, parseInt($('#kaDwellInput').value || '3', 10)));
-      await api('/api/v1/keepalive', 'POST', { profile, intervalDays, dwellSeconds: dwellMin * 60 });
+      const smsEnabled = $('#kaSmsEnabledInput').checked;
+      const smsRecipient = $('#kaSmsRecipientInput').value.trim();
+      const smsBody = $('#kaSmsBodyInput').value.trim() || 'Keepalive ping';
+      if (smsEnabled && !smsRecipient) throw new Error('invalid_recipient');
+      await api('/api/v1/keepalive', 'POST', {
+        profile,
+        intervalDays,
+        dwellSeconds: dwellMin * 60,
+        smsEnabled,
+        smsRecipient,
+        smsBody,
+      });
       S.dirty.ka = false;
       await refresh(true);
     }, '保号规则已保存');

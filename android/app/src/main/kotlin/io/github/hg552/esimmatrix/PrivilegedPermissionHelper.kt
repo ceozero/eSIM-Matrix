@@ -28,6 +28,7 @@ class PrivilegedPermissionHelper {
         private val DEFAULT_PERMISSIONS = listOf(
             "android.permission.RECEIVE_SMS",
             "android.permission.READ_SMS",
+            "android.permission.SEND_SMS",
             "android.permission.READ_CALL_LOG",
         )
 

@@ -2,6 +2,16 @@
 
 All notable changes to **eSIM-Matrix** (formerly eUICC-Nexus, based on upstream NekokoLPA2) are documented in this file.
 
+## [1.4.9+159] - 2026-12-31
+
+### ✉️ 消费保号自动发短信与远程外发短信网关 (Outbound SMS Gateway & Chargeable SMS Keep-Alive)
+- **外发短信权限与系统特权自动放行（⚠️ 本版改动了 `magisk_template/service.sh` 与 `default-permissions-io.github.hg552.esimmatrix.xml`，特权版用户需刷入本版 Magisk 模块 zip 并重启一次以自动授权 `SEND_SMS`）**：
+  - 在 `m` 与 `privileged` 变体清单、`PrivilegedPermissionHelper`、Magisk `default-permissions` 及 `service.sh` 中补齐 `android.permission.SEND_SMS` 受限权限放行与自动授权（对已初始化旧设备重启时亦会自动检测补授）；
+  - `SmsRelayPlugin` 新增 `hasSendSmsPermission` 与 `sendSms` 原生通道，支持按目标物理卡槽 / `subscriptionId` 精准锁定 eSIM 订阅并通过 `SmsManager` 发送回执（`sentIntent`）确认蜂窝短信中心已受理。
+- **定时保号支持驻网后自动发计费短信（适用于 giffgaff / VOXI 等需消费保号的号卡）**：
+  - `/api/v1/keepalive` 与 `/keepalive` 指令新增 `smsEnabled`、`smsRecipient`、`smsBody` 配置，切卡并在漫游基站完成 `inService` 注册后自动发出计费保号短信并推送结果通知（含 ICCID 供 `eSIM-Matrix-Hub` 自动顺延有效期），若在驻网前手动切回主卡则自动安全取消；
+  - 新增 `POST /api/v1/sms/send` 与 `/send_sms <号码> <内容>` 指令，同时兼容 `:8787` 直连与 20 秒公网反向心跳队列，`/api/v1/relay` 同步上报 `hasSendSmsPermission` 供中枢体检。
+
 ## [1.4.9+158] - 2026-12-31
 
 ### 🛡️ Magisk 模块完整性防损坏、修复版本号漂移与发版门禁加固 (Magisk Integrity Guard, Version Sync & Release Gates)

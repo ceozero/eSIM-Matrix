@@ -33,6 +33,7 @@ class SmsRelayConfiguration {
     this.barkLastDeliveryError,
     this.gatewayAvailable = true,
     this.hasSmsPermission = true,
+    this.hasSendSmsPermission = true,
     this.hasCallPermission = true,
   });
   factory SmsRelayConfiguration.fromPlatform(Object? value) {
@@ -102,6 +103,7 @@ class SmsRelayConfiguration {
           : null,
       gatewayAvailable: map['gatewayAvailable'] != false,
       hasSmsPermission: map['hasSmsPermission'] != false,
+      hasSendSmsPermission: map['hasSendSmsPermission'] != false,
       hasCallPermission: map['hasCallPermission'] != false,
     );
   }
@@ -130,6 +132,7 @@ class SmsRelayConfiguration {
   final String? barkLastDeliveryError;
   final bool gatewayAvailable;
   final bool hasSmsPermission;
+  final bool hasSendSmsPermission;
   final bool hasCallPermission;
 
   Map<String, Object?> barkToJson() => {
@@ -145,6 +148,7 @@ class SmsRelayConfiguration {
     'lastDeliveryError': barkLastDeliveryError,
     'gatewayAvailable': gatewayAvailable,
     'hasSmsPermission': hasSmsPermission,
+    'hasSendSmsPermission': hasSendSmsPermission,
     'hasCallPermission': hasCallPermission,
   };
 }
@@ -378,18 +382,41 @@ class SmsRelayService {
   Future<bool> hasPermission() async =>
       await _channel.invokeMethod<bool>('hasPermission') ?? false;
 
+  Future<bool> hasSendSmsPermission() async =>
+      await _channel.invokeMethod<bool>('hasSendSmsPermission') ?? false;
+
   Future<bool> hasCallPermission() async =>
       await _channel.invokeMethod<bool>('hasCallPermission') ?? false;
 
   Future<bool> requestPermission({
     bool requireSms = true,
     bool requireCall = false,
+    bool requireSendSms = false,
   }) async =>
       await _channel.invokeMethod<bool>('requestPermission', {
         'requireSms': requireSms,
         'requireCall': requireCall,
+        'requireSendSms': requireSendSms,
       }) ??
       false;
+
+  Future<Map<String, Object?>> sendSms({
+    required String to,
+    required String text,
+    int? subscriptionId,
+    int? slotIndex,
+  }) async {
+    final raw = await _channel.invokeMethod<Object?>('sendSms', {
+      'to': to,
+      'text': text,
+      if (subscriptionId != null) 'subscriptionId': subscriptionId,
+      if (slotIndex != null) 'slotIndex': slotIndex,
+    });
+    if (raw is Map) {
+      return raw.map((k, v) => MapEntry('$k', v));
+    }
+    return <String, Object?>{'sent': true, 'to': to};
+  }
 
   Future<SmsRelayConfiguration> loadConfiguration() async =>
       SmsRelayConfiguration.fromPlatform(

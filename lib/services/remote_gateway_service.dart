@@ -134,6 +134,7 @@ class RemoteGatewayService {
     @visibleForTesting Duration? statusProbeTimeout,
     @visibleForTesting Duration? readerOpTimeout,
     @visibleForTesting Duration? dashboardProfilesTimeout,
+    @visibleForTesting Duration? keepAliveSmsSettleDelay,
   }) : _smsRelay = smsRelay,
        _profiles = profiles ?? LpaRemoteProfileControl(),
        _updateService = updateService ?? UpdateService(),
@@ -145,7 +146,9 @@ class RemoteGatewayService {
            statusProbeTimeout ?? const Duration(seconds: 4),
        _readerOpTimeout = readerOpTimeout ?? const Duration(seconds: 4),
        _dashboardProfilesTimeout =
-           dashboardProfilesTimeout ?? const Duration(seconds: 8);
+           dashboardProfilesTimeout ?? const Duration(seconds: 8),
+       _keepAliveSmsSettleDelay =
+           keepAliveSmsSettleDelay ?? const Duration(seconds: 3);
 
   static final RemoteGatewayService instance = RemoteGatewayService();
   static const int port = 8787;
@@ -189,6 +192,9 @@ class RemoteGatewayService {
   final Duration _statusProbeTimeout;
   final Duration _readerOpTimeout;
   final Duration _dashboardProfilesTimeout;
+  final Duration _keepAliveSmsSettleDelay;
+  _PendingKeepAliveSms? _pendingKeepAliveSms;
+  int _keepAliveSmsGeneration = 0;
   List<Map<String, Object?>> _lastProfilesSnapshot =
       const <Map<String, Object?>>[];
   List<Map<String, Object?>> _lastReadersSnapshot =
@@ -385,6 +391,8 @@ class RemoteGatewayService {
         _log.warning('Gateway stop could not revert active session (${_errorCode(error)})');
       }
     }
+    _pendingKeepAliveSms = null;
+    _keepAliveSmsGeneration++;
     _running = false;
     _telegramPollGeneration++;
     _revertTimer?.cancel();
@@ -665,10 +673,68 @@ class RemoteGatewayService {
     return rules.map((r) => r.toJson()).toList(growable: false);
   }
 
+  static String? _normalizeSmsRecipient(String? raw) {
+    if (raw == null) return null;
+    final cleaned = raw.trim().replaceAll(RegExp(r'[\s()\-]+'), '');
+    if (cleaned.isEmpty) return null;
+    if (!RegExp(r'^\+?[0-9]{3,24}$').hasMatch(cleaned)) return null;
+    return cleaned;
+  }
+
+  Future<Map<String, Object?>> sendOutboundSms({
+    required String to,
+    required String text,
+    int? subscriptionId,
+    int? slotIndex,
+  }) async {
+    if (!_running) throw const RemoteGatewayException('gateway_stopped');
+    final cleanTo = _normalizeSmsRecipient(to);
+    if (cleanTo == null) {
+      throw const RemoteGatewayException('invalid_recipient');
+    }
+    final cleanText = text.trim();
+    if (cleanText.isEmpty || cleanText.length > 500) {
+      throw const RemoteGatewayException('invalid_sms_body');
+    }
+    int? effectiveSubId = subscriptionId;
+    int? effectiveSlot = slotIndex;
+    if (effectiveSubId == null && effectiveSlot == null) {
+      final sub = _selectMatchingSubscription(
+        _networkStatus?.subscriptions ?? const <NetworkStatusSubscription>[],
+      );
+      if (sub != null && sub.subscriptionId >= 0) {
+        effectiveSubId = sub.subscriptionId;
+        effectiveSlot = sub.slotIndex;
+      } else {
+        effectiveSlot = _profiles.networkSlotIndex;
+      }
+    }
+    try {
+      final res = await _smsRelay.sendSms(
+        to: cleanTo,
+        text: cleanText,
+        subscriptionId: effectiveSubId,
+        slotIndex: effectiveSlot,
+      );
+      return {
+        'status': 'sent',
+        'sent': true,
+        'to': cleanTo,
+        ...res,
+      };
+    } on PlatformException catch (error) {
+      final code = error.code.trim();
+      throw RemoteGatewayException(code.isEmpty ? 'sms_send_failed' : code);
+    }
+  }
+
   Future<Map<String, Object?>> setKeepAliveRule(
     String selector, {
     required int intervalDays,
     int? dwellSeconds,
+    bool? smsEnabled,
+    String? smsRecipient,
+    String? smsBody,
   }) => _serialize(() async {
     if (!_running) throw const RemoteGatewayException('gateway_stopped');
     if (intervalDays <= 0) {
@@ -678,6 +744,29 @@ class RemoteGatewayService {
     final target = _resolveProfileSelector(profiles, selector);
     final rules = await _loadKeepAliveRules();
     final existing = rules.where((r) => r.iccid == target.iccid).firstOrNull;
+    final effectiveSmsEnabled = smsEnabled ?? existing?.smsEnabled ?? false;
+    String? effectiveRecipient = smsRecipient != null
+        ? smsRecipient.trim()
+        : existing?.smsRecipient;
+    if (effectiveSmsEnabled) {
+      final normalized = _normalizeSmsRecipient(effectiveRecipient);
+      if (normalized == null) {
+        throw const RemoteGatewayException('invalid_recipient');
+      }
+      effectiveRecipient = normalized;
+    } else if (effectiveRecipient != null && effectiveRecipient.isEmpty) {
+      effectiveRecipient = null;
+    }
+    String? effectiveSmsBody = smsBody != null
+        ? smsBody.trim()
+        : existing?.smsBody;
+    if (effectiveSmsBody != null && effectiveSmsBody.length > 500) {
+      throw const RemoteGatewayException('invalid_sms_body');
+    }
+    if (effectiveSmsEnabled &&
+        (effectiveSmsBody == null || effectiveSmsBody.isEmpty)) {
+      effectiveSmsBody = 'Keepalive ping';
+    }
     rules.removeWhere((r) => r.iccid == target.iccid);
     final clampedDays = intervalDays.clamp(1, 365);
     final effectiveDwell =
@@ -691,6 +780,11 @@ class RemoteGatewayService {
       intervalDays: clampedDays,
       dwellSeconds: effectiveDwell,
       lastRunEpochMillis: lastRun,
+      smsEnabled: effectiveSmsEnabled,
+      smsRecipient: effectiveRecipient,
+      smsBody: effectiveSmsBody,
+      lastSmsSentAtMillis: existing?.lastSmsSentAtMillis,
+      lastSmsError: effectiveSmsEnabled ? existing?.lastSmsError : null,
     );
     rules.add(rule);
     await _saveKeepAliveRules(rules);
@@ -700,6 +794,9 @@ class RemoteGatewayService {
       'iccid': target.iccid,
       'intervalDays': clampedDays,
       'dwellSeconds': effectiveDwell,
+      'smsEnabled': rule.smsEnabled,
+      if (rule.smsRecipient != null) 'smsRecipient': rule.smsRecipient,
+      if (rule.smsBody != null) 'smsBody': rule.smsBody,
       'nextRunEpochMillis': rule.nextRunEpochMillis,
     };
   });
@@ -755,7 +852,10 @@ class RemoteGatewayService {
         final target = _resolveProfileSelector(profiles, selector);
         final rules = await _loadKeepAliveRules();
         final idx = rules.indexWhere((r) => r.iccid == target.iccid);
-        final dwell = idx >= 0 ? rules[idx].dwellSeconds : 180;
+        final existingRule = idx >= 0 ? rules[idx] : null;
+        final dwell = existingRule?.dwellSeconds ?? 180;
+        _pendingKeepAliveSms = null;
+        final smsGen = ++_keepAliveSmsGeneration;
         final res = await _switchProfile(
           target.iccid,
           duration: Duration(seconds: dwell),
@@ -771,12 +871,141 @@ class RemoteGatewayService {
           );
           await _saveKeepAliveRules(rules);
         }
+        final shouldSendSms = existingRule != null &&
+            existingRule.smsEnabled &&
+            existingRule.smsRecipient != null &&
+            existingRule.smsRecipient!.trim().isNotEmpty;
+        if (shouldSendSms) {
+          final pending = _PendingKeepAliveSms(
+            iccid: target.iccid,
+            alias: target.alias,
+            recipient: existingRule.smsRecipient!.trim(),
+            body: (existingRule.smsBody != null &&
+                    existingRule.smsBody!.trim().isNotEmpty)
+                ? existingRule.smsBody!.trim()
+                : 'Keepalive ping',
+            generation: smsGen,
+          );
+          if (res['state'] == 'already_active') {
+            final curSub = _selectMatchingSubscription(
+              _networkStatus?.subscriptions ??
+                  const <NetworkStatusSubscription>[],
+            );
+            unawaited(
+              _executeKeepAliveSms(
+                pending,
+                subscription: curSub,
+                settleDelay: Duration.zero,
+              ),
+            );
+          } else {
+            _pendingKeepAliveSms = pending;
+          }
+        }
         return {
           ...res,
           'keepAlive': true,
           'dwellSeconds': dwell,
+          'smsScheduled': shouldSendSms,
+          if (shouldSendSms) 'smsRecipient': existingRule.smsRecipient,
         };
       });
+
+  Future<void> _executeKeepAliveSms(
+    _PendingKeepAliveSms pending, {
+    required NetworkStatusSubscription? subscription,
+    required Duration settleDelay,
+  }) async {
+    if (settleDelay > Duration.zero) {
+      await Future<void>.delayed(settleDelay);
+    }
+    if (!_running || pending.generation != _keepAliveSmsGeneration) {
+      return;
+    }
+    final carrier = subscription?.carrierName;
+    try {
+      await sendOutboundSms(
+        to: pending.recipient,
+        text: pending.body,
+        subscriptionId:
+            (subscription != null && subscription.subscriptionId >= 0)
+                ? subscription.subscriptionId
+                : null,
+        slotIndex: subscription?.slotIndex ?? _profiles.networkSlotIndex,
+      );
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final rules = await _loadKeepAliveRules();
+      final idx = rules.indexWhere((r) => r.iccid == pending.iccid);
+      if (idx >= 0) {
+        rules[idx] = rules[idx].copyWith(
+          lastSmsSentAtMillis: now,
+          clearLastSmsError: true,
+        );
+        await _saveKeepAliveRules(rules);
+      }
+      unawaited(
+        _sendTelegramReply(
+          _TelegramReply(
+            '✉️ 【消费保号短信已发送】\n'
+            '• 卡片：【${pending.alias}】(ICCID: ${pending.iccid})\n'
+            '• 收件号码：${pending.recipient}\n'
+            '${carrier != null && carrier.isNotEmpty ? '• 驻网运营商：$carrier\n' : ''}'
+            '• 状态：计费保号短信已发出，驻留倒计时结束后将自动切回默认主卡。',
+            keyboard: const [
+              [
+                _TelegramButton('📡 查看基带状态', 'cmd:status'),
+                _TelegramButton('🏠 立即切回主卡', 'cmd:back'),
+              ],
+            ],
+          ),
+        ).catchError((Object _) {}),
+      );
+      unawaited(
+        _sendBarkEvent(
+          category: 'switch',
+          title: '✉️ 保号短信已发送：${pending.alias}',
+          subtitle: '发往 ${pending.recipient}',
+          body: '已通过【${pending.alias}】向 ${pending.recipient} 发送消费保号短信。',
+          level: 'timeSensitive',
+        ),
+      );
+    } catch (error) {
+      final code = _errorCode(error);
+      _log.warning('Keep-alive outbound SMS failed for ${pending.alias} ($code)');
+      final rules = await _loadKeepAliveRules();
+      final idx = rules.indexWhere((r) => r.iccid == pending.iccid);
+      if (idx >= 0) {
+        rules[idx] = rules[idx].copyWith(lastSmsError: code);
+        await _saveKeepAliveRules(rules);
+      }
+      unawaited(
+        _sendTelegramReply(
+          _TelegramReply(
+            '⚠️ 【消费保号短信发送失败】\n'
+            '• 卡片：【${pending.alias}】(ICCID: ${pending.iccid})\n'
+            '• 收件号码：${pending.recipient}\n'
+            '• 错误原因：$code\n\n'
+            '请检查手机 SEND_SMS 权限、卡内 PAYG 话费余额或漫游短信服务状态。',
+            keyboard: const [
+              [
+                _TelegramButton('📡 查看基带状态', 'cmd:status'),
+                _TelegramButton('🏠 切回默认主卡', 'cmd:back'),
+              ],
+            ],
+          ),
+        ).catchError((Object _) {}),
+      );
+      unawaited(
+        _sendBarkEvent(
+          category: 'switch',
+          title: '⚠️ 保号短信发送失败：${pending.alias}',
+          subtitle: '错误：$code',
+          body: '尝试向 ${pending.recipient} 发送消费保号短信失败（$code），请检查权限或卡内余额。',
+          level: 'timeSensitive',
+        ),
+      );
+    }
+  }
 
   Future<Map<String, Object?>> downloadProfile(
     String activationCode, {
@@ -923,6 +1152,10 @@ class RemoteGatewayService {
       await _saveDefault(savedDefault);
     }
 
+    if (!isKeepAlive) {
+      _pendingKeepAliveSms = null;
+      _keepAliveSmsGeneration++;
+    }
     final target = _resolveProfileSelector(profiles, selector);
     if (target.enabled) {
       return {'state': 'already_active', 'target': target.alias};
@@ -1085,6 +1318,8 @@ class RemoteGatewayService {
   }
 
   Future<Map<String, Object?>> _revert({required bool auto}) async {
+    _pendingKeepAliveSms = null;
+    _keepAliveSmsGeneration++;
     final session = _session ?? await _loadSession();
     final savedDefault = await _loadDefault();
     final targetDefaultIccid = savedDefault?.iccid ?? session?.defaultIccid;
@@ -1693,6 +1928,17 @@ class RemoteGatewayService {
         level: 'timeSensitive',
       ),
     );
+    final pendingSms = _pendingKeepAliveSms;
+    if (pendingSms != null && pendingSms.iccid == session.targetIccid) {
+      _pendingKeepAliveSms = null;
+      unawaited(
+        _executeKeepAliveSms(
+          pendingSms,
+          subscription: subscription,
+          settleDelay: _keepAliveSmsSettleDelay,
+        ),
+      );
+    }
     unawaited(
       Future<void>.delayed(const Duration(seconds: 3), () async {
         await _profiles.purgeSwitchNotifications();
@@ -2441,6 +2687,18 @@ class RemoteGatewayService {
         } else {
           final days = (body['intervalDays'] as num?)?.toInt() ?? 90;
           final dwell = (body['dwellSeconds'] as num?)?.toInt();
+          final rawSmsEn = body['smsEnabled'];
+          if (rawSmsEn != null && rawSmsEn is! bool) {
+            throw const RemoteGatewayException('invalid_config');
+          }
+          final rawRecipient = body['smsRecipient'];
+          if (rawRecipient != null && rawRecipient is! String) {
+            throw const RemoteGatewayException('invalid_config');
+          }
+          final rawSmsBody = body['smsBody'];
+          if (rawSmsBody != null && rawSmsBody is! String) {
+            throw const RemoteGatewayException('invalid_config');
+          }
           await _writeJson(
             request.response,
             HttpStatus.ok,
@@ -2448,6 +2706,9 @@ class RemoteGatewayService {
               profile,
               intervalDays: days,
               dwellSeconds: dwell,
+              smsEnabled: rawSmsEn as bool?,
+              smsRecipient: rawRecipient as String?,
+              smsBody: rawSmsBody as String?,
             ),
           );
         }
@@ -2468,6 +2729,28 @@ class RemoteGatewayService {
           request.response,
           HttpStatus.ok,
           await removeKeepAliveRule(selector),
+        );
+      } else if (request.method == 'POST' && path == '/api/v1/sms/send') {
+        final body = await _readJsonBody(request);
+        final rawTo = body['to'] ?? body['recipient'];
+        final rawText = body['text'] ?? body['body'];
+        if (rawTo is! String || rawTo.trim().isEmpty) {
+          throw const RemoteGatewayException('recipient_required');
+        }
+        if (rawText is! String || rawText.trim().isEmpty) {
+          throw const RemoteGatewayException('invalid_sms_body');
+        }
+        final subId = (body['subscriptionId'] as num?)?.toInt();
+        final slotIdx = (body['slotIndex'] as num?)?.toInt();
+        await _writeJson(
+          request.response,
+          HttpStatus.ok,
+          await sendOutboundSms(
+            to: rawTo,
+            text: rawText,
+            subscriptionId: subId,
+            slotIndex: slotIdx,
+          ),
         );
       } else if (request.method == 'POST' && path == '/api/v1/sms/retry') {
         final body = await _readJsonBody(request).catchError(
@@ -2895,6 +3178,7 @@ class RemoteGatewayService {
           'lastDeliveryAtMillis': cfg.lastDeliveryAtMillis,
           'lastDeliveryError': cfg.lastDeliveryError,
           'hasSmsPermission': cfg.hasSmsPermission,
+          'hasSendSmsPermission': cfg.hasSendSmsPermission,
           'hasCallPermission': cfg.hasCallPermission,
           'gatewayAvailable': cfg.gatewayAvailable,
         });
@@ -3235,7 +3519,8 @@ class RemoteGatewayService {
         'commands': [
           {'command': 'list', 'description': '📋 卡内 eSIM 列表与快捷按钮面板'},
           {'command': 'status', 'description': '📡 基带漫游、电量温度与芯片空间状态'},
-          {'command': 'keepalive', 'description': '🛡️ 定时自动切卡保号管理'},
+          {'command': 'keepalive', 'description': '🛡️ 定时自动切卡/发短信保号管理'},
+          {'command': 'send_sms', 'description': '✉️ 使用当前激活卡发送短信 (例: /send_sms +447... 内容)'},
           {'command': 'kick', 'description': '⚡ 快速刷新基带重搜网络 (防跨国漫游搜网卡顿)'},
           {'command': 'readers', 'description': '🔀 切换物理卡槽 / 读卡器 (SIM 1 / SIM 2)'},
           {'command': 'rename', 'description': '✏️ 修改卡片备注名 (例: /rename 2 英国卡)'},
@@ -3472,7 +3757,7 @@ class RemoteGatewayService {
         ? ''
         : trimmedText.substring(firstNewline + 1).trim();
     final command = RegExp(
-      r'^/(start|help|menu|list|status|use|use_temp|back|default|rename|keepalive|keepalive_now|readers|reader|retry_sms|download|download_test|delete|delete_confirm|delete_cancel|announce|guard|guard_toggle|guard_now|proxy|proxy_toggle|proxy_group|proxy_node|location|location_stop|tunnel|kick)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$',
+      r'^/(start|help|menu|list|status|use|use_temp|back|default|rename|keepalive|keepalive_now|send_sms|readers|reader|retry_sms|download|download_test|delete|delete_confirm|delete_cancel|announce|guard|guard_toggle|guard_now|proxy|proxy_toggle|proxy_group|proxy_node|location|location_stop|tunnel|kick)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$',
       caseSensitive: false,
     ).firstMatch(commandLine);
     if (command == null) return null;
@@ -3735,7 +4020,10 @@ class RemoteGatewayService {
         final nextDate = DateTime.fromMillisecondsSinceEpoch(rule.nextRunEpochMillis)
             .toIso8601String()
             .substring(0, 10);
-        buffer.writeln('[${i + 1}] 🟢 ${p.alias}：每 ${rule.intervalDays} 天保号（下次：$nextDate）');
+        final smsDesc = rule.smsEnabled && (rule.smsRecipient?.isNotEmpty ?? false)
+            ? ' · ✉️自动发短信至 ${rule.smsRecipient}'
+            : '';
+        buffer.writeln('[${i + 1}] 🟢 ${p.alias}：每 ${rule.intervalDays} 天保号$smsDesc（下次：$nextDate）');
         rows.add([
           _TelegramButton('⚡ 立即保号 #${i + 1} $shortName', 'ka_now:${i + 1}'),
           _TelegramButton('❌ 关闭 #${i + 1} 保号', 'ka_off:${i + 1}'),
@@ -4317,17 +4605,81 @@ class RemoteGatewayService {
           if (argument.trim().isEmpty) {
             return await _buildKeepAliveReply();
           }
-          final kaParts = argument.trim().split(RegExp(r'\s+'));
+          final trimmedKa = argument.trim();
+          final kaParts = trimmedKa.split(RegExp(r'\s+'));
           final kaSelector = kaParts.first;
           final kaArg = kaParts.length > 1 ? kaParts[1].toLowerCase() : '90';
           final days = (kaArg == 'off' || kaArg == '0' || kaArg == 'stop')
               ? 0
               : (int.tryParse(kaArg) ?? 90);
-          final res = await setKeepAliveRule(kaSelector, intervalDays: days);
+          int? dwellSec;
+          bool? smsEn;
+          String? smsTo;
+          String? smsText;
+          if (days > 0 && kaParts.length > 2) {
+            var cursor = 2;
+            if (kaParts[cursor].toLowerCase().startsWith('dwell=')) {
+              dwellSec = int.tryParse(kaParts[cursor].substring(6));
+              cursor++;
+            }
+            if (cursor < kaParts.length) {
+              final flag = kaParts[cursor].toLowerCase();
+              if (flag == 'nosms' || flag == 'sms=off') {
+                smsEn = false;
+              } else if (flag == 'sms' && cursor + 1 < kaParts.length) {
+                smsEn = true;
+                smsTo = kaParts[cursor + 1];
+                if (cursor + 2 < kaParts.length) {
+                  smsText = kaParts.sublist(cursor + 2).join(' ');
+                }
+              }
+            }
+          }
+          final res = await setKeepAliveRule(
+            kaSelector,
+            intervalDays: days,
+            dwellSeconds: dwellSec,
+            smsEnabled: smsEn,
+            smsRecipient: smsTo,
+            smsBody: smsText,
+          );
+          final smsNote = res['smsEnabled'] == true
+              ? '（驻网后自动向 ${res['smsRecipient']} 发送消费保号短信）'
+              : '';
           final msg = days <= 0
               ? '✅ 已关闭【${res['target']}】的定时保号规则。'
-              : '🛡️ 已为【${res['target']}】设置每 ${res['intervalDays']} 天自动切卡驻网保号！';
+              : '🛡️ 已为【${res['target']}】设置每 ${res['intervalDays']} 天自动保号$smsNote！';
           return await _buildKeepAliveReply(prefixHeader: msg);
+        case 'send_sms':
+          final trimmedSms = argument.trim();
+          final firstSpace = trimmedSms.indexOf(RegExp(r'\s'));
+          if (trimmedSms.isEmpty || firstSpace <= 0) {
+            return const _TelegramReply(
+              '✉️ 发送短信用法：\n'
+              '`/send_sms <收件号码> <短信内容>`\n'
+              '例如：`/send_sms +447700900123 Keepalive ping`',
+              keyboard: [
+                [_TelegramButton('📡 查看基带状态', 'cmd:status')],
+              ],
+            );
+          }
+          final smsRecipientArg = trimmedSms.substring(0, firstSpace).trim();
+          final smsBodyArg = trimmedSms.substring(firstSpace + 1).trim();
+          final sentRes = await sendOutboundSms(
+            to: smsRecipientArg,
+            text: smsBodyArg,
+          );
+          return _TelegramReply(
+            '✉️ 短信已通过当前激活卡发出！\n'
+            '• 收件号码：${sentRes['to']}\n'
+            '• 内容：$smsBodyArg',
+            keyboard: const [
+              [
+                _TelegramButton('📡 查看基带状态', 'cmd:status'),
+                _TelegramButton('🏠 切回默认主卡', 'cmd:back'),
+              ],
+            ],
+          );
         case 'keepalive_now':
           if (argument.trim().isEmpty) {
             return await _buildKeepAliveReply();
@@ -5354,6 +5706,22 @@ class _TelegramReply {
   };
 }
 
+class _PendingKeepAliveSms {
+  const _PendingKeepAliveSms({
+    required this.iccid,
+    required this.alias,
+    required this.recipient,
+    required this.body,
+    required this.generation,
+  });
+
+  final String iccid;
+  final String alias;
+  final String recipient;
+  final String body;
+  final int generation;
+}
+
 class _KeepAliveRule {
   const _KeepAliveRule({
     required this.iccid,
@@ -5361,6 +5729,11 @@ class _KeepAliveRule {
     required this.intervalDays,
     required this.dwellSeconds,
     required this.lastRunEpochMillis,
+    this.smsEnabled = false,
+    this.smsRecipient,
+    this.smsBody,
+    this.lastSmsSentAtMillis,
+    this.lastSmsError,
   });
 
   final String iccid;
@@ -5368,6 +5741,11 @@ class _KeepAliveRule {
   final int intervalDays;
   final int dwellSeconds;
   final int lastRunEpochMillis;
+  final bool smsEnabled;
+  final String? smsRecipient;
+  final String? smsBody;
+  final int? lastSmsSentAtMillis;
+  final String? lastSmsError;
 
   int get nextRunEpochMillis =>
       lastRunEpochMillis + intervalDays * 24 * 60 * 60 * 1000;
@@ -5377,12 +5755,24 @@ class _KeepAliveRule {
     int? intervalDays,
     int? dwellSeconds,
     int? lastRunEpochMillis,
+    bool? smsEnabled,
+    String? smsRecipient,
+    String? smsBody,
+    int? lastSmsSentAtMillis,
+    String? lastSmsError,
+    bool clearLastSmsError = false,
   }) => _KeepAliveRule(
     iccid: iccid,
     alias: alias ?? this.alias,
     intervalDays: intervalDays ?? this.intervalDays,
     dwellSeconds: dwellSeconds ?? this.dwellSeconds,
     lastRunEpochMillis: lastRunEpochMillis ?? this.lastRunEpochMillis,
+    smsEnabled: smsEnabled ?? this.smsEnabled,
+    smsRecipient: smsRecipient ?? this.smsRecipient,
+    smsBody: smsBody ?? this.smsBody,
+    lastSmsSentAtMillis: lastSmsSentAtMillis ?? this.lastSmsSentAtMillis,
+    lastSmsError:
+        clearLastSmsError ? null : (lastSmsError ?? this.lastSmsError),
   );
 
   Map<String, Object?> toJson() => {
@@ -5392,16 +5782,38 @@ class _KeepAliveRule {
     'dwellSeconds': dwellSeconds,
     'lastRunEpochMillis': lastRunEpochMillis,
     'nextRunEpochMillis': nextRunEpochMillis,
+    'smsEnabled': smsEnabled,
+    if (smsRecipient != null && smsRecipient!.isNotEmpty)
+      'smsRecipient': smsRecipient,
+    if (smsBody != null && smsBody!.isNotEmpty) 'smsBody': smsBody,
+    if (lastSmsSentAtMillis != null)
+      'lastSmsSentAtMillis': lastSmsSentAtMillis,
+    if (lastSmsError != null && lastSmsError!.isNotEmpty)
+      'lastSmsError': lastSmsError,
   };
 
   factory _KeepAliveRule.fromJson(Map value) {
     final map = Map<Object?, Object?>.from(value);
+    final rawRecipient = map['smsRecipient'];
+    final rawBody = map['smsBody'];
+    final rawErr = map['lastSmsError'];
     return _KeepAliveRule(
       iccid: '${map['iccid'] ?? ''}',
       alias: '${map['alias'] ?? ''}',
       intervalDays: (map['intervalDays'] as num?)?.toInt() ?? 90,
       dwellSeconds: (map['dwellSeconds'] as num?)?.toInt() ?? 180,
       lastRunEpochMillis: (map['lastRunEpochMillis'] as num?)?.toInt() ?? 0,
+      smsEnabled: map['smsEnabled'] == true,
+      smsRecipient: rawRecipient is String && rawRecipient.trim().isNotEmpty
+          ? rawRecipient.trim()
+          : null,
+      smsBody: rawBody is String && rawBody.trim().isNotEmpty
+          ? rawBody.trim()
+          : null,
+      lastSmsSentAtMillis: (map['lastSmsSentAtMillis'] as num?)?.toInt(),
+      lastSmsError: rawErr is String && rawErr.trim().isNotEmpty
+          ? rawErr.trim()
+          : null,
     );
   }
 }
