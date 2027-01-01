@@ -2,6 +2,16 @@
 
 All notable changes to **eSIM-Matrix** (formerly eUICC-Nexus, based on upstream NekokoLPA2) are documented in this file.
 
+## [1.4.9+162] - 2027-01-01
+
+### 🎨 重构「短信转发」页面交互与视觉布局 (Redesigned SMS Relay & Gateway Console)
+- **三段式信息架构重构**（本版未改动 `magisk_template/`，支持直接覆盖更新免重启）：
+  - 将原本冗长的单页拆分为 **「转发通道」「收件记录」「网关设置」** 三段式视图，顶部副标题动态显示当前运行通道与网关在线状态，原常驻 6 行隐私说明收进右上角信息弹窗；
+  - **转发通道概览 + 底部编辑 Sheet**：首屏仅展示主通道（Webhook / Telegram / Cloudflare 加密隧道）与 Bark 并行推送两张简洁状态卡（支持开关即时生效与 Webhook/Telegram/CF/Bark 一键测试）；点击「编辑配置」在底部弹窗中修改，Bark 互斥的「完整链接导入」与「手动填写」改为二段切换、事件范围改为 2 列网格，彻底修复 360dp 窄屏上按钮折行成大方块与标题折字问题；
+  - **收件记录高频优化**：支持「全部 / 失败」筛选与一键补发失败记录，识别到验证码时在卡片正文上方以高亮胶囊置顶展示、点击即复制；
+  - **网关设置去重精简**：Web 面板地址、脱敏 Token 与「默认回滚主卡」收敛为紧凑键值行（点击「更改」弹窗选卡，移除与「管理」页重复的平铺列表）；切卡自动化保留流量卫士开关与代理/定位联动状态摘要；LPA 快捷下卡（含右上角 Speedtest 测试卡菜单）与 Telegram 指令速查收进弹窗入口。
+- **模块化拆分与窄屏 Widget 测试**：将 `sms_relay_page.dart` 拆分为 `lib/widgets/sms_relay/` 下的 6 个独立模块，补充 360×800 窄屏 `test/pages/sms_relay_page_test.dart` 并纳入 CI 分析与测试门禁。
+
 ## [1.4.9+161] - 2027-01-01
 
 ### 🛠️ 修复 MIUI / HyperOS 等魔改 ROM 拦截特权静默安装导致一键更新失败 (Auto-Fallback When OEM ROM Rejects `apk_privileged`)

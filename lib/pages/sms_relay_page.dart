@@ -1,20 +1,32 @@
 import 'dart:async';
-import 'dart:math';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../l10n/app_localizations.dart';
-import '../services/sms_relay_service.dart';
 import '../services/remote_gateway_service.dart';
+import '../services/sms_relay_service.dart';
 import '../settings/app_settings.dart';
+import '../widgets/sms_relay/bark_config_sheet.dart';
+import '../widgets/sms_relay/channels_tab.dart';
+import '../widgets/sms_relay/gateway_automation_tab.dart';
+import '../widgets/sms_relay/primary_channel_sheet.dart';
+import '../widgets/sms_relay/sms_history_tab.dart';
+import '../widgets/sms_relay/sms_relay_shared.dart';
+import '../widgets/styled_header_scaffold.dart';
 import 'location_console_page.dart';
 import 'proxy_console_page.dart';
-import '../widgets/glass/glass_surface.dart';
-import '../widgets/styled_header_scaffold.dart';
+
 class SmsRelayPage extends StatefulWidget {
-  const SmsRelayPage({super.key});
+  const SmsRelayPage({
+    super.key,
+    this.service = const SmsRelayService(),
+    this.gatewayService,
+  });
+
+  final SmsRelayService service;
+  final RemoteGatewayService? gatewayService;
 
   @override
   State<SmsRelayPage> createState() => _SmsRelayPageState();
@@ -22,37 +34,41 @@ class SmsRelayPage extends StatefulWidget {
 
 class _SmsRelayPageState extends State<SmsRelayPage>
     with WidgetsBindingObserver {
-  final SmsRelayService _service = const SmsRelayService();
-  final TextEditingController _endpointController = TextEditingController();
-  final TextEditingController _tokenController = TextEditingController();
-  final TextEditingController _chatIdController = TextEditingController();
-  final TextEditingController _cfChannelController = TextEditingController();
-  final TextEditingController _barkServerUrlController = TextEditingController();
-  final TextEditingController _barkDeviceKeyController = TextEditingController();
-  final TextEditingController _barkFullUrlController = TextEditingController();
-  final TextEditingController _barkGroupController = TextEditingController();
-  final TextEditingController _activationCodeController = TextEditingController();
-  final TextEditingController _confirmationCodeController = TextEditingController();
+  RemoteGatewayService get _gateway =>
+      widget.gatewayService ?? RemoteGatewayService.instance;
+
+  SmsRelaySection _section = SmsRelaySection.channels;
 
   bool _loading = true;
-  bool _saving = false;
+  bool _savingPrimary = false;
+  bool _testingPrimary = false;
+  bool _savingBark = false;
+  bool _testingBark = false;
   bool _requestingPermission = false;
   bool _available = false;
   bool _gatewayAvailable = true;
   bool _permissionGranted = false;
   bool _callPermissionGranted = false;
+
+  // Primary channel state
   bool _enabled = false;
-  bool _tokenConfigured = false;
   String _mode = SmsRelayMode.telegram;
+  String _endpoint = '';
+  String _webhookEndpoint = '';
+  String _telegramChatId = '';
+  String _cfChannelId = '';
+  bool _tokenConfigured = false;
   bool _webhookTokenConfigured = false;
   bool _telegramTokenConfigured = false;
   bool _cfTokenConfigured = false;
-  bool _testingCfWorker = false;
-  bool _discoveringChat = false;
-  bool _testingTelegram = false;
   int? _lastDeliveryAtMillis;
   String? _lastDeliveryError;
+  String? _primaryError;
+
+  // Bark parallel channel state
   bool _barkEnabled = false;
+  String _barkServerUrl = 'https://api.day.app';
+  String _barkGroup = 'eSIM-Matrix';
   bool _barkKeyConfigured = false;
   bool _barkPushSms = true;
   bool _barkPushCalls = true;
@@ -60,34 +76,21 @@ class _SmsRelayPageState extends State<SmsRelayPage>
   bool _barkPushBattery = true;
   int? _barkLastDeliveryAtMillis;
   String? _barkLastDeliveryError;
-  bool _savingBark = false;
-  bool _testingBark = false;
   String? _barkError;
-  String? _savedChatId;
-  String? _error;
+
+  // History & gateway state
   List<SmsHistoryEntry> _history = const <SmsHistoryEntry>[];
   List<Map<String, Object?>> _gatewayProfiles = const <Map<String, Object?>>[];
   String? _gatewayDefaultProfile;
   String? _gatewayApiToken;
   bool _loadingGatewayProfiles = false;
-  bool _downloadingProfile = false;
-  bool _runningCardOp = false;
-  String? _remoteOpStatus;
 
-  // Switch automation: roaming data guard + proxy linkage. These are stored in
-  // AppSettings and applied by RemoteGatewayService on every profile switch.
-  // The controller URL, secret and group live in the proxy console, which is the
-  // only place that edits them, so this page does not carry copies.
+  // Switch automation state
   bool _guardEnabled = true;
   bool _guardRestoreOnRevert = true;
   bool _linkageBusy = false;
   String? _linkageStatus;
   bool _linkageStatusIsError = false;
-
-  // Secondary sections start folded; the page's main job is the forwarding form.
-  bool _historyExpanded = false;
-  bool _remoteOpsExpanded = false;
-  bool _linkageExpanded = false;
 
   @override
   void initState() {
@@ -97,15 +100,690 @@ class _SmsRelayPageState extends State<SmsRelayPage>
     unawaited(_load());
   }
 
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        _available &&
+        !_requestingPermission &&
+        !_savingPrimary &&
+        !_savingBark) {
+      unawaited(_refreshStatusOnly());
+    }
+  }
+
   void _hydrateLinkage() {
     final settings = AppSettings();
     _guardEnabled = settings.dataGuardEnabled;
     _guardRestoreOnRevert = settings.dataGuardRestoreOnRevert;
   }
 
-  /// The gateway reads these switches on every switch, so they are written the
-  /// moment they change. There is no Save button: a settings card whose only
-  /// action is "save what you just toggled" is one more step to forget.
+  String get _activeEndpoint =>
+      _mode == SmsRelayMode.webhook && _webhookEndpoint.isNotEmpty
+      ? _webhookEndpoint
+      : _endpoint;
+
+  bool get _primaryConfigured {
+    if (!_tokenConfigured) return false;
+    return switch (_mode) {
+      SmsRelayMode.telegram => _telegramChatId.trim().isNotEmpty,
+      SmsRelayMode.cfWorker =>
+        _cfChannelId.trim().isNotEmpty && _activeEndpoint.trim().isNotEmpty,
+      _ => _activeEndpoint.trim().isNotEmpty,
+    };
+  }
+
+  String _headerSubtitle() {
+    if (_loading) return '正在读取通道状态...';
+    if (!_available) return '当前构建不支持短信转发';
+    final activeChannels = <String>[];
+    if (_enabled && _primaryConfigured) {
+      activeChannels.add(primaryModeShortLabel(_mode));
+    }
+    if (_barkEnabled && _barkKeyConfigured) {
+      activeChannels.add('Bark');
+    }
+    final channelPart = activeChannels.isEmpty
+        ? '转发未开启'
+        : '${activeChannels.join(' + ')} 运行中';
+    if (_gateway.isRunning) {
+      return '$channelPart · 网关在线';
+    }
+    return channelPart;
+  }
+
+  Future<void> _refreshStatusOnly() async {
+    try {
+      final permissionGranted = await widget.service.hasPermission();
+      final configuration = await widget.service.loadConfiguration();
+      final history = await widget.service.loadHistory();
+      if (!mounted) return;
+      setState(() {
+        _permissionGranted = permissionGranted;
+        _callPermissionGranted = configuration.hasCallPermission;
+        _gatewayAvailable = configuration.gatewayAvailable;
+        _lastDeliveryAtMillis = configuration.lastDeliveryAtMillis;
+        _lastDeliveryError = configuration.lastDeliveryError;
+        _barkLastDeliveryAtMillis = configuration.barkLastDeliveryAtMillis;
+        _barkLastDeliveryError = configuration.barkLastDeliveryError;
+        _history = history;
+        if (permissionGranted && _primaryError == 'permission_denied') {
+          _primaryError = null;
+        }
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _load() async {
+    if (mounted) setState(() => _loading = true);
+    try {
+      final available = await widget.service.isAvailable();
+      if (!mounted) return;
+      if (!available) {
+        setState(() {
+          _available = false;
+          _loading = false;
+        });
+        return;
+      }
+      final permissionGranted = await widget.service.hasPermission();
+      final configuration = await widget.service.loadConfiguration();
+      final history = await widget.service.loadHistory();
+      RemoteGatewayConfiguration? gwConfig;
+      try {
+        gwConfig = await widget.service.loadGatewayConfiguration();
+      } catch (_) {}
+      if (!mounted) return;
+      setState(() {
+        _available = true;
+        _gatewayAvailable = configuration.gatewayAvailable;
+        _permissionGranted = permissionGranted;
+        _callPermissionGranted = configuration.hasCallPermission;
+        _enabled = configuration.enabled;
+        _mode = configuration.mode;
+        _endpoint = configuration.endpoint ?? '';
+        _webhookEndpoint = configuration.webhookEndpoint ?? '';
+        _telegramChatId = configuration.telegramChatId ?? '';
+        _cfChannelId = configuration.cfChannelId ?? '';
+        _webhookTokenConfigured = configuration.webhookTokenConfigured;
+        _telegramTokenConfigured = configuration.telegramTokenConfigured;
+        _cfTokenConfigured = configuration.cfTokenConfigured;
+        _tokenConfigured = switch (configuration.mode) {
+          SmsRelayMode.telegram => configuration.telegramTokenConfigured,
+          SmsRelayMode.cfWorker => configuration.cfTokenConfigured,
+          _ => configuration.webhookTokenConfigured,
+        };
+        _lastDeliveryAtMillis = configuration.lastDeliveryAtMillis;
+        _lastDeliveryError = configuration.lastDeliveryError;
+        _barkEnabled = configuration.barkEnabled;
+        _barkServerUrl = configuration.barkServerUrl;
+        _barkGroup = configuration.barkGroup;
+        _barkKeyConfigured = configuration.barkKeyConfigured;
+        _barkPushSms = configuration.barkPushSms;
+        _barkPushCalls = configuration.barkPushCalls;
+        _barkPushSwitch = configuration.barkPushSwitch;
+        _barkPushBattery = configuration.barkPushBattery;
+        _barkLastDeliveryAtMillis = configuration.barkLastDeliveryAtMillis;
+        _barkLastDeliveryError = configuration.barkLastDeliveryError;
+        _history = history;
+        _gatewayApiToken = gwConfig?.apiToken;
+        _primaryError = null;
+        _barkError = null;
+        _loading = false;
+      });
+      _syncGatewayLifecycle();
+      unawaited(_loadGatewayProfiles());
+    } on PlatformException {
+      if (!mounted) return;
+      setState(() {
+        _available = true;
+        _primaryError = 'settings_unavailable';
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _available = true;
+        _primaryError = 'settings_unavailable';
+        _loading = false;
+      });
+    }
+  }
+
+  void _syncGatewayLifecycle() {
+    if (_enabled ||
+        _barkEnabled ||
+        (_telegramTokenConfigured && _telegramChatId.isNotEmpty)) {
+      unawaited(_gateway.resumeIfEnabled().catchError((Object _) {}));
+    } else {
+      unawaited(_gateway.stop().catchError((Object _) {}));
+    }
+  }
+
+  Future<bool> _requestPermission({
+    bool requireSms = true,
+    bool requireCall = false,
+  }) async {
+    setState(() => _requestingPermission = true);
+    try {
+      final granted = await widget.service.requestPermission(
+        requireSms: requireSms,
+        requireCall: requireCall,
+      );
+      final hasSms = await widget.service.hasPermission();
+      final hasCall = await widget.service.hasCallPermission();
+      if (!mounted) return granted;
+      setState(() {
+        _permissionGranted = hasSms;
+        _callPermissionGranted = hasCall;
+        _requestingPermission = false;
+      });
+      return granted;
+    } on PlatformException {
+      if (!mounted) return false;
+      setState(() {
+        _primaryError = 'settings_unavailable';
+        _requestingPermission = false;
+      });
+      return false;
+    }
+  }
+
+  Future<void> _onPrimaryToggle(bool enabled) async {
+    if (enabled && !_primaryConfigured) {
+      await _openPrimaryEditSheet(overrideEnabled: true);
+      return;
+    }
+    if (enabled && !_permissionGranted && !_requestingPermission) {
+      final granted = await _requestPermission();
+      if (!granted || !mounted) {
+        setState(() => _primaryError = 'permission_denied');
+        return;
+      }
+    }
+    final previous = _enabled;
+    setState(() {
+      _enabled = enabled;
+      _savingPrimary = true;
+      _primaryError = null;
+    });
+    try {
+      final isTelegram = _mode == SmsRelayMode.telegram;
+      final isCf = _mode == SmsRelayMode.cfWorker;
+      await widget.service.saveConfiguration(
+        mode: _mode,
+        endpoint: isTelegram ? null : _activeEndpoint.trim(),
+        telegramChatId: isTelegram ? _telegramChatId.trim() : null,
+        cfChannelId: isCf ? _cfChannelId.trim() : null,
+        token: '',
+        enabled: enabled,
+      );
+      _syncGatewayLifecycle();
+    } on PlatformException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _enabled = previous;
+        _primaryError = mapSmsRelayPlatformError(error.code);
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _enabled = previous;
+        _primaryError = 'settings_unavailable';
+      });
+    } finally {
+      if (mounted) setState(() => _savingPrimary = false);
+    }
+  }
+
+  Future<void> _openPrimaryEditSheet({bool? overrideEnabled}) async {
+    final l10n = AppLocalizations.of(context)!;
+    final saved = await showSmsRelaySheet<bool>(
+      context: context,
+      builder: (_) => PrimaryChannelEditSheet(
+        initialMode: _mode,
+        initialEnabled: overrideEnabled ?? _enabled,
+        initialEndpoint: _endpoint,
+        initialWebhookEndpoint: _webhookEndpoint,
+        initialTelegramChatId: _telegramChatId,
+        initialCfChannelId: _cfChannelId,
+        webhookTokenConfigured: _webhookTokenConfigured,
+        telegramTokenConfigured: _telegramTokenConfigured,
+        cfTokenConfigured: _cfTokenConfigured,
+        onDiscoverTelegramChat: (token) async {
+          try {
+            final chat = await widget.service.discoverTelegramChat(
+              token: token,
+            );
+            return (chat: chat, error: null);
+          } on PlatformException catch (error) {
+            return (chat: null, error: mapSmsRelayPlatformError(error.code));
+          } catch (_) {
+            return (chat: null, error: 'telegram_request_failed');
+          }
+        },
+        onSave: ({
+          required String mode,
+          required bool enabled,
+          required String endpoint,
+          required String telegramChatId,
+          required String cfChannelId,
+          required String token,
+        }) async {
+          if (enabled && !_permissionGranted) {
+            final ok = await _requestPermission();
+            if (!ok) return 'permission_denied';
+          }
+          try {
+            final isTelegram = mode == SmsRelayMode.telegram;
+            final isCf = mode == SmsRelayMode.cfWorker;
+            await widget.service.saveConfiguration(
+              mode: mode,
+              endpoint: isTelegram ? null : endpoint,
+              telegramChatId: isTelegram ? telegramChatId : null,
+              cfChannelId: isCf ? cfChannelId : null,
+              token: token,
+              enabled: enabled,
+            );
+            return null;
+          } on PlatformException catch (error) {
+            return mapSmsRelayPlatformError(error.code);
+          } catch (_) {
+            return 'settings_unavailable';
+          }
+        },
+        onClearToken: () async {
+          try {
+            await widget.service.clearToken();
+            return null;
+          } on PlatformException {
+            return 'settings_unavailable';
+          }
+        },
+      ),
+    );
+    if (saved == true && mounted) {
+      await _load();
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(l10n.smsRelaySaved)));
+      }
+    }
+  }
+
+  Future<void> _testPrimaryChannel() async {
+    final l10n = AppLocalizations.of(context)!;
+    setState(() {
+      _testingPrimary = true;
+      _primaryError = null;
+    });
+    try {
+      switch (_mode) {
+        case SmsRelayMode.telegram:
+          await widget.service.testTelegram();
+          break;
+        case SmsRelayMode.cfWorker:
+          await widget.service.testCfWorker();
+          break;
+        default:
+          await widget.service.testWebhook();
+          break;
+      }
+      await _refreshHistory();
+      if (!mounted) return;
+      final successText = switch (_mode) {
+        SmsRelayMode.telegram => l10n.smsRelayTelegramTestSent,
+        SmsRelayMode.cfWorker => 'CF Worker 加密隧道测试消息已送达',
+        _ => 'Webhook 测试消息已送达',
+      };
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(successText)));
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() => _primaryError = mapSmsRelayPlatformError(error.code));
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _primaryError = _mode == SmsRelayMode.telegram
+              ? 'telegram_request_failed'
+              : 'network_error',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _testingPrimary = false);
+    }
+  }
+
+  void _copyCfWebUrl() {
+    final base = _activeEndpoint.trim().replaceAll(RegExp(r'/+$'), '');
+    final effectiveBase = base.isNotEmpty
+        ? base
+        : 'https://nexus-relay.nexus-relay.workers.dev';
+    final url = '$effectiveBase/?channel=${_cfChannelId.trim()}';
+    Clipboard.setData(ClipboardData(text: url));
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('已复制接码看板地址（含密钥的完整链接可在编辑中查看）')),
+    );
+  }
+
+  Future<void> _onBarkToggle(bool enabled) async {
+    if (enabled && !_barkKeyConfigured) {
+      await _openBarkEditSheet(overrideEnabled: true);
+      return;
+    }
+    if (enabled) {
+      final needSms = _barkPushSms && !_permissionGranted;
+      final needCall =
+          _gatewayAvailable && _barkPushCalls && !_callPermissionGranted;
+      if (needSms || needCall) {
+        final ok = await _requestPermission(
+          requireSms: needSms,
+          requireCall: needCall,
+        );
+        if (!ok) {
+          if (mounted) {
+            setState(
+              () => _barkError = needCall && !needSms
+                  ? 'call_permission_denied'
+                  : 'permission_denied',
+            );
+          }
+          return;
+        }
+      }
+    }
+    final previous = _barkEnabled;
+    setState(() {
+      _barkEnabled = enabled;
+      _savingBark = true;
+      _barkError = null;
+    });
+    try {
+      await widget.service.saveBarkConfiguration(
+        enabled: enabled,
+        serverUrl: _barkServerUrl,
+        deviceKey: null,
+        fullUrl: null,
+        group: _barkGroup,
+        pushSms: _barkPushSms,
+        pushCalls: _gatewayAvailable ? _barkPushCalls : false,
+        pushSwitch: _gatewayAvailable ? _barkPushSwitch : false,
+        pushBattery: _gatewayAvailable ? _barkPushBattery : false,
+      );
+      _syncGatewayLifecycle();
+    } on PlatformException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _barkEnabled = previous;
+        _barkError = error.code;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _barkEnabled = previous;
+        _barkError = 'storage_error';
+      });
+    } finally {
+      if (mounted) setState(() => _savingBark = false);
+    }
+  }
+
+  Future<void> _openBarkEditSheet({bool? overrideEnabled}) async {
+    final saved = await showSmsRelaySheet<bool>(
+      context: context,
+      builder: (_) => BarkConfigEditSheet(
+        initialEnabled: overrideEnabled ?? _barkEnabled,
+        initialServerUrl: _barkServerUrl,
+        initialGroup: _barkGroup,
+        keyConfigured: _barkKeyConfigured,
+        initialPushSms: _barkPushSms,
+        initialPushCalls: _barkPushCalls,
+        initialPushSwitch: _barkPushSwitch,
+        initialPushBattery: _barkPushBattery,
+        gatewayAvailable: _gatewayAvailable,
+        onSave: ({
+          required bool enabled,
+          required bool importByFullUrl,
+          required String fullUrl,
+          required String serverUrl,
+          required String deviceKey,
+          required String group,
+          required bool pushSms,
+          required bool pushCalls,
+          required bool pushSwitch,
+          required bool pushBattery,
+        }) async {
+          if (enabled) {
+            final needSms = pushSms && !_permissionGranted;
+            final needCall =
+                _gatewayAvailable && pushCalls && !_callPermissionGranted;
+            if (needSms || needCall) {
+              final ok = await _requestPermission(
+                requireSms: needSms,
+                requireCall: needCall,
+              );
+              if (!ok) {
+                return needCall && !needSms
+                    ? 'call_permission_denied'
+                    : 'permission_denied';
+              }
+            }
+          }
+          try {
+            await widget.service.saveBarkConfiguration(
+              enabled: enabled,
+              serverUrl: importByFullUrl ? null : serverUrl,
+              deviceKey: importByFullUrl || deviceKey.isEmpty
+                  ? null
+                  : deviceKey,
+              fullUrl: importByFullUrl ? fullUrl : null,
+              group: group.isEmpty ? 'eSIM-Matrix' : group,
+              pushSms: pushSms,
+              pushCalls: _gatewayAvailable ? pushCalls : false,
+              pushSwitch: _gatewayAvailable ? pushSwitch : false,
+              pushBattery: _gatewayAvailable ? pushBattery : false,
+            );
+            return null;
+          } on PlatformException catch (error) {
+            return error.code;
+          } catch (_) {
+            return 'storage_error';
+          }
+        },
+        onClear: () async {
+          try {
+            await widget.service.clearBarkConfiguration();
+            return null;
+          } on PlatformException catch (error) {
+            return error.code;
+          } catch (_) {
+            return 'storage_error';
+          }
+        },
+      ),
+    );
+    if (saved == true && mounted) {
+      await _load();
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Bark 推送配置已更新')));
+      }
+    }
+  }
+
+  Future<void> _testBark() async {
+    setState(() {
+      _testingBark = true;
+      _barkError = null;
+    });
+    try {
+      await widget.service.testBark();
+      await _refreshHistory();
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Bark 测试推送已发出，请查看 iPhone 通知')));
+      }
+    } on PlatformException catch (error) {
+      if (mounted) setState(() => _barkError = error.code);
+    } catch (_) {
+      if (mounted) setState(() => _barkError = 'network_error');
+    } finally {
+      if (mounted) setState(() => _testingBark = false);
+    }
+  }
+
+  Future<void> _refreshHistory() async {
+    try {
+      final history = await widget.service.loadHistory();
+      final configuration = await widget.service.loadConfiguration();
+      if (!mounted) return;
+      setState(() {
+        _history = history;
+        _lastDeliveryAtMillis = configuration.lastDeliveryAtMillis;
+        _lastDeliveryError = configuration.lastDeliveryError;
+        _barkLastDeliveryAtMillis = configuration.barkLastDeliveryAtMillis;
+        _barkLastDeliveryError = configuration.barkLastDeliveryError;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _deleteHistoryItem(String id) async {
+    try {
+      await widget.service.deleteHistoryItem(id);
+      await _refreshHistory();
+    } catch (_) {}
+  }
+
+  Future<void> _retryFailedHistory({String? id}) async {
+    try {
+      final count = await widget.service.retryFailedHistory(id: id);
+      await _refreshHistory();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              count > 0 ? '已成功补发 $count 条短信' : '补发未成功，请检查网络或通道配置',
+            ),
+          ),
+        );
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _clearAllHistory() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('清空短信转发记录'),
+        content: const Text('确定要删除所有本地保存的历史短信转发记录吗？此操作不可恢复。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('确认清空'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await widget.service.clearHistory();
+      await _refreshHistory();
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('已清空所有历史短信记录')));
+      }
+    } catch (_) {}
+  }
+
+  Future<({List<Map<String, Object?>> profiles, String? defaultProfile})>
+  _loadGatewayProfiles() async {
+    if (_loadingGatewayProfiles) {
+      return (
+        profiles: _gatewayProfiles,
+        defaultProfile: _gatewayDefaultProfile,
+      );
+    }
+    if (mounted) setState(() => _loadingGatewayProfiles = true);
+    try {
+      final st = await _gateway.status();
+      final list = await _gateway.listProfiles();
+      final gwConfig = await widget.service.loadGatewayConfiguration();
+      final defaultProfile = st['defaultProfile'] as String?;
+      if (mounted) {
+        setState(() {
+          _gatewayProfiles = list;
+          _gatewayDefaultProfile = defaultProfile;
+          _gatewayApiToken = gwConfig.apiToken;
+        });
+      }
+      return (profiles: list, defaultProfile: defaultProfile);
+    } catch (_) {
+      return (
+        profiles: _gatewayProfiles,
+        defaultProfile: _gatewayDefaultProfile,
+      );
+    } finally {
+      if (mounted) setState(() => _loadingGatewayProfiles = false);
+    }
+  }
+
+  Future<String> _downloadProfileFromSheet({
+    required String activationCode,
+    String? confirmationCode,
+    void Function(String msg)? onStatus,
+  }) async {
+    try {
+      final res = await _gateway.downloadProfile(
+        activationCode,
+        confirmationCode: confirmationCode,
+        onStatus: onStatus,
+      );
+      await _loadGatewayProfiles();
+      return '下卡成功！ICCID: ${res['iccid'] ?? ''}';
+    } catch (e) {
+      return '下卡失败：$e';
+    }
+  }
+
+  Future<String> _switchProfileFromSheet(String iccid, String alias) async {
+    try {
+      await _gateway.switchProfile(iccid);
+      await _loadGatewayProfiles();
+      return '已切换至「$alias」，正在等待基带搜网驻留。';
+    } catch (e) {
+      return '切卡失败：$e';
+    }
+  }
+
+  Future<String> _setDefaultFromSheet() async {
+    try {
+      final res = await _gateway.setDefaultProfile();
+      if (mounted) {
+        setState(() {
+          _gatewayDefaultProfile = res['defaultProfile'] as String?;
+        });
+      }
+      return '已将「${res['defaultProfile']}」设为默认回滚主卡。';
+    } catch (e) {
+      return '设定默认主卡失败：$e';
+    }
+  }
+
   Future<void> _persistLinkage() async {
     final settings = AppSettings();
     setState(() {
@@ -120,10 +798,10 @@ class _SmsRelayPageState extends State<SmsRelayPage>
         _linkageStatus = '已保存';
         _linkageStatusIsError = false;
       });
-    } catch (error) {
+    } catch (_) {
       if (!mounted) return;
       setState(() {
-        _linkageStatus = '保存失败：$error';
+        _linkageStatus = '保存失败';
         _linkageStatusIsError = true;
       });
     } finally {
@@ -136,19 +814,6 @@ class _SmsRelayPageState extends State<SmsRelayPage>
     unawaited(_persistLinkage());
   }
 
-  /// The console owns injection testing now: it can pick a coordinate, show the
-  /// providers that actually registered and report a real failure, none of which
-  /// fits in a settings card.
-  Future<void> _openLocationConsole() async {
-    await Navigator.push(
-      context,
-      MaterialPageRoute(builder: (_) => const LocationConsolePage()),
-    );
-    if (!mounted) return;
-    _hydrateLinkage();
-    setState(() {});
-  }
-
   Future<void> _openProxyConsole() async {
     await Navigator.push(
       context,
@@ -159,2098 +824,233 @@ class _SmsRelayPageState extends State<SmsRelayPage>
     setState(() {});
   }
 
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _endpointController.dispose();
-    _tokenController.dispose();
-    _cfChannelController.dispose();
-    _barkServerUrlController.dispose();
-    _barkDeviceKeyController.dispose();
-    _barkFullUrlController.dispose();
-    _barkGroupController.dispose();
-    _chatIdController.dispose();
-    _activationCodeController.dispose();
-    _confirmationCodeController.dispose();
-    super.dispose();
+  Future<void> _openLocationConsole() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const LocationConsolePage()),
+    );
+    if (!mounted) return;
+    _hydrateLinkage();
+    setState(() {});
   }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed &&
-        _available &&
-        !_requestingPermission &&
-        !_saving) {
-      unawaited(_refreshStatusOnly());
-    }
-  }
-
-  Future<void> _refreshStatusOnly() async {
-    try {
-      final permissionGranted = await _service.hasPermission();
-      final configuration = await _service.loadConfiguration();
-      final history = await _service.loadHistory();
-      if (!mounted) return;
-      setState(() {
-        _permissionGranted = permissionGranted;
-        _callPermissionGranted = configuration.hasCallPermission;
-        _gatewayAvailable = configuration.gatewayAvailable;
-        _lastDeliveryAtMillis = configuration.lastDeliveryAtMillis;
-        _lastDeliveryError = configuration.lastDeliveryError;
-        _barkLastDeliveryAtMillis = configuration.barkLastDeliveryAtMillis;
-        _barkLastDeliveryError = configuration.barkLastDeliveryError;
-        _history = history;
-        if (permissionGranted && _error == 'permission_denied') {
-          _error = null;
-        }
-      });
-    } catch (_) {}
-  }
-  Future<void> _load() async {
-    if (mounted) setState(() => _loading = true);
-    try {
-      final available = await _service.isAvailable();
-      if (!mounted) return;
-      if (!available) {
-        setState(() {
-          _available = false;
-          _loading = false;
-        });
-        return;
-      }
-      final permissionGranted = await _service.hasPermission();
-      final configuration = await _service.loadConfiguration();
-      final history = await _service.loadHistory();
-      RemoteGatewayConfiguration? gwConfig;
-      try {
-        gwConfig = await _service.loadGatewayConfiguration();
-      } catch (_) {}
-      if (!mounted) return;
-      _endpointController.text = configuration.endpoint ?? '';
-      _chatIdController.text = configuration.telegramChatId ?? '';
-      _cfChannelController.text = configuration.cfChannelId ?? '';
-      _barkServerUrlController.text = configuration.barkServerUrl;
-      _barkGroupController.text = configuration.barkGroup;
-      _cfTokenConfigured = configuration.cfTokenConfigured;
-      _savedChatId = configuration.telegramChatId;
-      setState(() {
-        _available = true;
-        _gatewayAvailable = configuration.gatewayAvailable;
-        _permissionGranted = permissionGranted;
-        _callPermissionGranted = configuration.hasCallPermission;
-        _enabled = configuration.enabled;
-        _mode = configuration.mode;
-        _tokenConfigured = switch (configuration.mode) {
-          SmsRelayMode.telegram => configuration.telegramTokenConfigured,
-          SmsRelayMode.cfWorker => configuration.cfTokenConfigured,
-          _ => configuration.webhookTokenConfigured,
-        };
-        _webhookTokenConfigured = configuration.webhookTokenConfigured;
-        _telegramTokenConfigured = configuration.telegramTokenConfigured;
-        _lastDeliveryAtMillis = configuration.lastDeliveryAtMillis;
-        _lastDeliveryError = configuration.lastDeliveryError;
-        _barkEnabled = configuration.barkEnabled;
-        _barkKeyConfigured = configuration.barkKeyConfigured;
-        _barkPushSms = configuration.barkPushSms;
-        _barkPushCalls = configuration.barkPushCalls;
-        _barkPushSwitch = configuration.barkPushSwitch;
-        _barkPushBattery = configuration.barkPushBattery;
-        _barkLastDeliveryAtMillis = configuration.barkLastDeliveryAtMillis;
-        _barkLastDeliveryError = configuration.barkLastDeliveryError;
-        _history = history;
-        _gatewayApiToken = gwConfig?.apiToken;
-        _error = null;
-        _barkError = null;
-        _loading = false;
-      });
-      if (_enabled ||
-          _barkEnabled ||
-          (_telegramTokenConfigured && (_savedChatId?.isNotEmpty ?? false))) {
-        unawaited(
-          RemoteGatewayService.instance
-              .resumeIfEnabled()
-              .catchError((Object _) {}),
-        );
-      }
-      unawaited(_loadGatewayProfiles());
-    } on PlatformException {
-      if (!mounted) return;
-      setState(() {
-        _error = 'settings_unavailable';
-        _loading = false;
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _error = 'settings_unavailable';
-        _loading = false;
-      });
-    }
-  }
-
-  Future<bool> _requestPermission({
-    bool requireSms = true,
-    bool requireCall = false,
-  }) async {
-    setState(() => _requestingPermission = true);
-    try {
-      final granted = await _service.requestPermission(
-        requireSms: requireSms,
-        requireCall: requireCall,
-      );
-      final hasSms = await _service.hasPermission();
-      final hasCall = await _service.hasCallPermission();
-      if (!mounted) return granted;
-      setState(() {
-        _permissionGranted = hasSms;
-        _callPermissionGranted = hasCall;
-        _error = granted ? null : 'permission_denied';
-        _requestingPermission = false;
-      });
-      return granted;
-    } on PlatformException {
-      if (!mounted) return false;
-      setState(() {
-        _error = 'settings_unavailable';
-        _requestingPermission = false;
-      });
-      return false;
-    }
-  }
-
-  void _onEnabledChanged(bool enabled) {
-    setState(() {
-      _enabled = enabled;
-      _error = null;
-    });
-    unawaited(_persistEnabledToggle(enabled));
-    if (enabled && !_permissionGranted && !_requestingPermission) {
-      unawaited(_requestPermission());
-    }
-  }
-
-  Future<void> _persistEnabledToggle(bool enabled) async {
-    final isTelegram = _mode == SmsRelayMode.telegram;
-    final isCf = _mode == SmsRelayMode.cfWorker;
-    final endpoint = _endpointController.text.trim();
-    final telegramChatId = _chatIdController.text.trim();
-    final cfChannelId = _cfChannelController.text.trim();
-    if (isTelegram && telegramChatId.isEmpty) return;
-    if (isCf && (cfChannelId.isEmpty || !SmsRelayService.isSecureEndpoint(endpoint))) return;
-    if (!isTelegram && !isCf && !SmsRelayService.isSecureEndpoint(endpoint)) return;
-    try {
-      await _service.saveConfiguration(
-        mode: _mode,
-        endpoint: isTelegram ? null : endpoint,
-        telegramChatId: isTelegram ? telegramChatId : null,
-        cfChannelId: isCf ? cfChannelId : null,
-        token: _tokenController.text,
-        enabled: enabled,
-      );
-      if (enabled || (_telegramTokenConfigured && telegramChatId.isNotEmpty)) {
-        unawaited(RemoteGatewayService.instance.resumeIfEnabled());
-      }
-    } catch (_) {}
-  }
-  void _onModeChanged(String? mode) {
-    if (mode == null || mode == _mode) return;
-    _tokenController.clear();
-    setState(() {
-      _mode = mode;
-      _tokenConfigured = switch (mode) {
-        SmsRelayMode.telegram => _telegramTokenConfigured,
-        SmsRelayMode.cfWorker => _cfTokenConfigured,
-        _ => _webhookTokenConfigured,
-      };
-      if (mode == SmsRelayMode.cfWorker) {
-        if (_endpointController.text.trim().isEmpty) {
-          _endpointController.text = 'https://nexus-relay.nexus-relay.workers.dev';
-        }
-        if (_cfChannelController.text.trim().isEmpty) {
-          _generateRandomChannel();
-        }
-      }
-      _error = null;
-    });
-  }
-
-  Future<void> _discoverTelegramChat() async {
-    final l10n = AppLocalizations.of(context)!;
-    if (_tokenController.text.trim().isEmpty && !_telegramTokenConfigured) {
-      setState(() => _error = 'token_required');
-      return;
-    }
-    setState(() {
-      _discoveringChat = true;
-      _error = null;
-    });
-    try {
-      final chat = await _service.discoverTelegramChat(
-        token: _tokenController.text.trim(),
-      );
-      if (!mounted) return;
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(l10n.smsRelayConfirmPrivateChat),
-          content: Text(
-            l10n.smsRelayDiscoveredPrivateChat(chat.displayName, chat.chatId),
+  void _showPrivacyDialog() {
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('隐私与数据说明'),
+        content: const Text(
+          '启用转发后，发件人、短信正文（可能含验证码）以及可用的卡槽、订阅与运营商信息将发送到你配置的 Webhook、Telegram、Cloudflare 隧道或 Bark 目的地。\n\n'
+          '• 凭据密钥使用 Android Keystore 硬件加密保存；\n'
+          '• 应用会在本地缓存近期转发记录以便查看与补发，你可随时在「收件记录」中单条删除或一键清空；\n'
+          '• 请仅配置由你本人控制的接收目的地，注意群组或频道成员可见范围。',
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('我知道了'),
           ),
-          actions: [
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPermissionBanner(AppLocalizations l10n) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: scheme.errorContainer.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: scheme.error.withValues(alpha: 0.35)),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.sms_failed_outlined, size: 20, color: scheme.error),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                l10n.smsRelayPermissionRequired,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
             TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(l10n.cancel),
+              onPressed: () => unawaited(openAppSettings()),
+              child: Text(l10n.openSettings),
             ),
+            const SizedBox(width: 4),
             FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(l10n.smsRelayUsePrivateChat),
+              onPressed: _requestingPermission ? null : _requestPermission,
+              child: const Text('授权'),
             ),
           ],
         ),
-      );
-      if (confirmed == true && mounted) {
-        _chatIdController.text = chat.chatId;
-        setState(() => _error = null);
-      }
-    } on PlatformException catch (error) {
-      if (mounted) setState(() => _error = _platformError(error.code));
-    } catch (_) {
-      if (mounted) setState(() => _error = 'telegram_request_failed');
-    } finally {
-      if (mounted) setState(() => _discoveringChat = false);
-    }
-  }
-
-  Future<void> _testTelegram() async {
-    final l10n = AppLocalizations.of(context)!;
-    setState(() {
-      _testingTelegram = true;
-      _error = null;
-    });
-    try {
-      await _service.testTelegram();
-      final history = await _service.loadHistory();
-      if (mounted) {
-        setState(() => _history = history);
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(l10n.smsRelayTelegramTestSent)));
-      }
-    } on PlatformException catch (error) {
-      if (mounted) setState(() => _error = _platformError(error.code));
-    } catch (_) {
-      if (mounted) setState(() => _error = 'telegram_request_failed');
-    } finally {
-      if (mounted) setState(() => _testingTelegram = false);
-    }
-  }
-
-  void _generateRandomChannel() {
-    final random = Random.secure();
-    final hex = List.generate(8, (_) => random.nextInt(16).toRadixString(16)).join();
-    setState(() {
-      _cfChannelController.text = 'ch_$hex';
-    });
-  }
-
-  void _generateRandomSecret() {
-    final random = Random.secure();
-    final hex = List.generate(64, (_) => random.nextInt(16).toRadixString(16)).join();
-    setState(() {
-      _tokenController.text = hex;
-    });
-  }
-
-  String _getLiveWebUrl() {
-    final endpoint = _endpointController.text.trim().replaceAll(RegExp(r'/+$'), '');
-    final channel = _cfChannelController.text.trim();
-    final key = _tokenController.text.trim();
-    final base = endpoint.isNotEmpty ? endpoint : 'https://nexus-relay.nexus-relay.workers.dev';
-    if (key.isNotEmpty) {
-      return '$base/?channel=$channel#key=$key';
-    }
-    return '$base/?channel=$channel';
-  }
-
-  Future<void> _testCfWorker() async {
-    setState(() {
-      _testingCfWorker = true;
-      _error = null;
-    });
-    try {
-      await _service.testCfWorker();
-      final history = await _service.loadHistory();
-      if (mounted) {
-        setState(() => _history = history);
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('CF Worker 加密隧道测试消息已送达！')),
-        );
-      }
-    } on PlatformException catch (error) {
-      if (mounted) setState(() => _error = _platformError(error.code));
-    } catch (_) {
-      if (mounted) setState(() => _error = 'network_error');
-    } finally {
-      if (mounted) setState(() => _testingCfWorker = false);
-    }
-  }
-
-  String _platformError(String code) => switch (code) {
-    'invalid_endpoint' || 'https_required' => 'invalid_endpoint',
-    'token_required' || 'telegram_config_required' || 'cf_config_required' => 'token_required',
-    'invalid_chat_id' => 'invalid_chat_id',
-    'invalid_channel_id' => 'invalid_channel_id',
-    'invalid_cf_secret' => 'invalid_cf_secret',
-    'permission_required' => 'permission_required',
-    'invalid_bot_token' ||
-    'telegram_api_error' ||
-    'telegram_api_rejected' ||
-    'telegram_invalid_response' ||
-    'telegram_network_error' ||
-    'telegram_response_too_large' ||
-    'telegram_transport_error' ||
-    'telegram_unavailable' => 'telegram_request_failed',
-    _ => 'settings_unavailable',
-  };
-
-  Future<void> _save() async {
-    final l10n = AppLocalizations.of(context)!;
-    final isTelegram = _mode == SmsRelayMode.telegram;
-    final isCf = _mode == SmsRelayMode.cfWorker;
-    final endpoint = _endpointController.text.trim();
-    final telegramChatId = _chatIdController.text.trim();
-    final cfChannelId = _cfChannelController.text.trim();
-    if (!isTelegram && !SmsRelayService.isSecureEndpoint(endpoint)) {
-      setState(() => _error = 'invalid_endpoint');
-      return;
-    }
-    if (isTelegram && telegramChatId.isEmpty) {
-      setState(() => _error = 'invalid_chat_id');
-      return;
-    }
-    if (isCf && cfChannelId.isEmpty) {
-      setState(() => _error = 'invalid_channel_id');
-      return;
-    }
-    if (isTelegram && telegramChatId != _savedChatId) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(l10n.smsRelayConfirmPrivateChat),
-          content: Text('${l10n.smsRelayPrivacy}\n\nChat ID: $telegramChatId'),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(context, false), child: Text(l10n.cancel)),
-            FilledButton(onPressed: () => Navigator.pop(context, true), child: Text(l10n.save)),
-          ],
-        ),
-      );
-      if (confirmed != true || !mounted) return;
-    }
-    if (_enabled && !_permissionGranted) {
-      if (!await _requestPermission()) return;
-    }
-
-    setState(() {
-      _saving = true;
-      _error = null;
-    });
-    try {
-      await _service.saveConfiguration(
-        mode: _mode,
-        endpoint: isTelegram ? null : endpoint,
-        telegramChatId: isTelegram ? telegramChatId : null,
-        cfChannelId: isCf ? cfChannelId : null,
-        token: _tokenController.text,
-        enabled: _enabled,
-      );
-      _tokenController.clear();
-      await _load();
-      if (_enabled ||
-          _barkEnabled ||
-          (_telegramTokenConfigured && (_savedChatId?.isNotEmpty ?? false))) {
-        unawaited(
-          RemoteGatewayService.instance
-              .resumeIfEnabled()
-              .catchError((Object _) {}),
-        );
-      } else {
-        unawaited(
-          RemoteGatewayService.instance.stop().catchError((Object _) {}),
-        );
-      }
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(l10n.smsRelaySaved)));
-      }
-    } on PlatformException catch (error) {
-      if (!mounted) return;
-      setState(() => _error = _platformError(error.code));
-    } catch (_) {
-      if (mounted) setState(() => _error = 'settings_unavailable');
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
-  }
-
-  Future<void> _clearToken() async {
-    final l10n = AppLocalizations.of(context)!;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.smsRelayClearToken),
-        content: Text(l10n.smsRelayClearTokenConfirm),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(l10n.smsRelayForgetToken),
-          ),
-        ],
       ),
     );
-    if (confirmed != true) return;
-
-    try {
-      await _service.clearToken();
-      _tokenController.clear();
-      await _load();
-      if (!_barkEnabled) {
-        unawaited(RemoteGatewayService.instance.stop());
-      }
-    } on PlatformException {
-      if (mounted) setState(() => _error = 'settings_unavailable');
-    }
   }
 
-  Future<void> _saveBark() async {
-    final fullUrl = _barkFullUrlController.text.trim();
-    final serverUrl = _barkServerUrlController.text.trim();
-    final deviceKey = _barkDeviceKeyController.text.trim();
-    final group = _barkGroupController.text.trim();
-    if (fullUrl.isNotEmpty) {
-      if (!SmsRelayService.isValidBarkFullUrl(fullUrl)) {
-        setState(() => _barkError = 'invalid_endpoint');
-        return;
-      }
-      if (deviceKey.isNotEmpty) {
-        setState(() => _barkError = 'bark_input_conflict');
-        return;
-      }
-    } else if (serverUrl.isNotEmpty && !SmsRelayService.isValidBarkServerUrl(serverUrl)) {
-      setState(() => _barkError = 'invalid_endpoint');
-      return;
-    }
-    if (_barkEnabled) {
-      final needSms = _barkPushSms && !_permissionGranted;
-      final needCall = _gatewayAvailable && _barkPushCalls && !_callPermissionGranted;
-      if (needSms || needCall) {
-        final ok = await _requestPermission(
-          requireSms: needSms,
-          requireCall: needCall,
-        );
-        if (!ok) {
-          if (mounted) {
-            setState(() => _barkError = needCall && !needSms ? 'call_permission_denied' : 'permission_denied');
-          }
-          return;
-        }
-      }
-    }
-    setState(() {
-      _savingBark = true;
-      _barkError = null;
-    });
-    try {
-      await _service.saveBarkConfiguration(
-        enabled: _barkEnabled,
-        serverUrl: fullUrl.isNotEmpty ? null : serverUrl,
-        deviceKey: fullUrl.isNotEmpty || deviceKey.isEmpty ? null : deviceKey,
-        fullUrl: fullUrl.isEmpty ? null : fullUrl,
-        group: group.isEmpty ? 'eSIM-Matrix' : group,
-        pushSms: _barkPushSms,
-        pushCalls: _gatewayAvailable ? _barkPushCalls : false,
-        pushSwitch: _gatewayAvailable ? _barkPushSwitch : false,
-        pushBattery: _gatewayAvailable ? _barkPushBattery : false,
-      );
-      _barkDeviceKeyController.clear();
-      _barkFullUrlController.clear();
-      await _load();
-      unawaited(
-        RemoteGatewayService.instance
-            .resumeIfEnabled()
-            .catchError((Object _) {}),
-      );
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Bark 推送配置已保存')),
-        );
-      }
-    } on PlatformException catch (error) {
-      if (mounted) setState(() => _barkError = error.code);
-    } catch (_) {
-      if (mounted) setState(() => _barkError = 'storage_error');
-    } finally {
-      if (mounted) setState(() => _savingBark = false);
-    }
-  }
-
-  Future<void> _testBark() async {
-    setState(() {
-      _testingBark = true;
-      _barkError = null;
-    });
-    try {
-      await _service.testBark();
-      await _refreshHistory();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('✅ Bark 测试推送已发出，请查看 iPhone 通知')),
-        );
-      }
-    } on PlatformException catch (error) {
-      if (mounted) setState(() => _barkError = error.code);
-    } catch (_) {
-      if (mounted) setState(() => _barkError = 'network_error');
-    } finally {
-      if (mounted) setState(() => _testingBark = false);
-    }
-  }
-
-  Future<void> _clearBark() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('清除 Bark 配置'),
-        content: const Text('确定要移除已加密保存的 Bark Device Key 并关闭 Bark 推送吗？'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('确认清除'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) return;
-    try {
-      await _service.clearBarkConfiguration();
-      _barkDeviceKeyController.clear();
-      _barkFullUrlController.clear();
-      await _load();
-      unawaited(
-        RemoteGatewayService.instance
-            .resumeIfEnabled()
-            .catchError((Object _) {}),
-      );
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Bark 推送配置已清除')),
-        );
-      }
-    } on PlatformException catch (error) {
-      if (mounted) setState(() => _barkError = error.code);
-    }
-  }
-
-  String _barkErrorMessage(String code) => switch (code) {
-    'invalid_endpoint' || 'https_required' =>
-      'Bark 地址无效：公网需使用 https://，内网/Tailscale 可用 http://，官方地址请不要在服务器框直接拼接 Key',
-    'bark_key_required' || 'bark_config_required' =>
-      '请填写 Bark Device Key（更换服务器地址时也需重新提供新 Key），或使用下方完整链接导入',
-    'bark_input_conflict' =>
-      '“完整链接导入”与手动填写 Device Key 不能同时输入，请只使用其中一种方式',
-    'invalid_bark_key' => 'Bark Device Key 格式无效，请检查是否包含多余空格或斜杠',
-    'permission_denied' => '请先授予短信接收权限以启用短信 Bark 推送',
-    'call_permission_denied' => '请先授予读取电话状态权限以启用来电 Bark 推送',
-    'bark_invalid_response' || 'bark_incomplete_response' =>
-      'Bark 服务器返回了无效或不完整的响应，请确认地址为有效的 Bark 服务端',
-    'network_error' => '连接 Bark 服务器失败，请检查网络或自建服务地址',
-    _ => 'Bark 操作失败 ($code)',
-  };
-
-  String _barkDeliveryLabel() {
-    if (_barkLastDeliveryError != null) {
-      return '最近推送失败：$_barkLastDeliveryError';
-    }
-    final deliveredAt = _barkLastDeliveryAtMillis;
-    if (deliveredAt == null) return '尚未发送过 Bark 推送';
-    return '最近推送成功：${_formatHistoryTime(deliveredAt)}';
-  }
-
-  Widget _buildBarkCard() {
-    final theme = Theme.of(context);
-    final subtle = theme.colorScheme.onSurfaceVariant;
-    return _buildCardContainer(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.notifications_active_outlined, color: theme.colorScheme.primary),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Bark 推送（并行通道 · 支持自建）',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    Text(
-                      '可独立使用，也可与 Telegram / Webhook 并行推送至 iPhone',
-                      style: theme.textTheme.bodySmall?.copyWith(color: subtle),
-                    ),
-                  ],
-                ),
+  Widget _buildSectionSwitcher() {
+    final historyLabel = _history.isEmpty
+        ? '收件记录'
+        : '记录 (${_history.length})';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+      child: SizedBox(
+        width: double.infinity,
+        child: SegmentedButton<SmsRelaySection>(
+          key: const Key('sms_relay_section_switcher'),
+          showSelectedIcon: false,
+          segments: [
+            const ButtonSegment<SmsRelaySection>(
+              value: SmsRelaySection.channels,
+              label: Text('转发通道', maxLines: 1, overflow: TextOverflow.ellipsis),
+            ),
+            ButtonSegment<SmsRelaySection>(
+              value: SmsRelaySection.history,
+              label: Text(
+                historyLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
-              Switch(
-                value: _barkEnabled,
-                onChanged: _savingBark
-                    ? null
-                    : (value) => setState(() {
-                          _barkEnabled = value;
-                          _barkError = null;
-                        }),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _barkFullUrlController,
-            obscureText: true,
-            autocorrect: false,
-            enableSuggestions: false,
-            textInputAction: TextInputAction.next,
-            decoration: const InputDecoration(
-              labelText: '完整 Bark 链接一键导入（选填）',
-              hintText: '如 https://bark.example.com/subpath/MyDeviceKey',
-              helperText: '自动拆分末段为加密 Key 并保留自建前缀；使用此项时下方 Key 留空',
-              border: OutlineInputBorder(),
             ),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _barkServerUrlController,
-            keyboardType: TextInputType.url,
-            autocorrect: false,
-            textInputAction: TextInputAction.next,
-            decoration: const InputDecoration(
-              labelText: 'Bark 服务器基础地址',
-              hintText: 'https://api.day.app 或自建地址如 https://bark.example.com',
-              helperText: '公网需 HTTPS，局域网 / Tailscale 支持 HTTP；不含 Device Key',
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _barkDeviceKeyController,
-            obscureText: true,
-            autocorrect: false,
-            enableSuggestions: false,
-            textInputAction: TextInputAction.next,
-            decoration: InputDecoration(
-              labelText: 'Bark Device Key',
-              hintText: _barkKeyConfigured
-                  ? '已使用 Keystore 加密保存；更换服务器地址时需重新填写'
-                  : '在 iOS Bark App 中复制的 Device Key',
-              border: const OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _barkGroupController,
-            autocorrect: false,
-            textInputAction: TextInputAction.done,
-            decoration: const InputDecoration(
-              labelText: '通知分组前缀（选填）',
-              hintText: 'eSIM-Matrix',
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 12),
-          Text(
-            '推送事件范围',
-            style: theme.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              FilterChip(
-                label: const Text('📩 短信（OTP自动复制）'),
-                selected: _barkPushSms,
-                onSelected: _savingBark ? null : (v) => setState(() => _barkPushSms = v),
-              ),
-              if (_gatewayAvailable) ...[
-                FilterChip(
-                  label: const Text('📞 来电振铃'),
-                  selected: _barkPushCalls,
-                  onSelected: _savingBark ? null : (v) => setState(() => _barkPushCalls = v),
-                ),
-                FilterChip(
-                  label: const Text('🔄 切卡 / 就绪 / 回滚'),
-                  selected: _barkPushSwitch,
-                  onSelected: _savingBark ? null : (v) => setState(() => _barkPushSwitch = v),
-                ),
-                FilterChip(
-                  label: const Text('🔋 低电量 / 断电 / 高温'),
-                  selected: _barkPushBattery,
-                  onSelected: _savingBark ? null : (v) => setState(() => _barkPushBattery = v),
-                ),
-              ],
-            ],
-          ),
-          const SizedBox(height: 10),
-          Text(
-            _barkDeliveryLabel(),
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: _barkLastDeliveryError != null ? theme.colorScheme.error : subtle,
-            ),
-          ),
-          if (_barkError != null) ...[
-            const SizedBox(height: 8),
-            Text(
-              _barkErrorMessage(_barkError!),
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.error,
-              ),
+            const ButtonSegment<SmsRelaySection>(
+              value: SmsRelaySection.gateway,
+              label: Text('网关设置', maxLines: 1, overflow: TextOverflow.ellipsis),
             ),
           ],
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: FilledButton.icon(
-                  onPressed: _savingBark ? null : _saveBark,
-                  icon: _savingBark
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.save_outlined, size: 18),
-                  label: const Text('保存 Bark 配置'),
-                ),
-              ),
-              const SizedBox(width: 8),
-              OutlinedButton.icon(
-                onPressed: _savingBark || _testingBark || !_barkKeyConfigured
-                    ? null
-                    : _testBark,
-                icon: _testingBark
-                    ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.send_outlined, size: 18),
-                label: const Text('测试推送'),
-              ),
-              if (_barkKeyConfigured) ...[
-                const SizedBox(width: 4),
-                IconButton(
-                  tooltip: '清除 Bark 配置',
-                  onPressed: _savingBark ? null : _clearBark,
-                  icon: const Icon(Icons.delete_outline),
-                ),
-              ],
-            ],
-          ),
-        ],
+          selected: {_section},
+          onSelectionChanged: (selection) {
+            final next = selection.first;
+            setState(() => _section = next);
+            if (next == SmsRelaySection.history) {
+              unawaited(_refreshHistory());
+            } else if (next == SmsRelaySection.gateway) {
+              unawaited(_loadGatewayProfiles());
+            }
+          },
+        ),
       ),
-    );
-  }
-
-  String _errorMessage(AppLocalizations l10n) => switch (_error) {
-    'invalid_endpoint' => l10n.smsRelayInvalidEndpoint,
-    'token_required' =>
-      _mode == SmsRelayMode.telegram
-          ? l10n.smsRelayBotTokenRequired
-          : _mode == SmsRelayMode.cfWorker
-              ? '请输入或生成 256 位隧道加密密钥'
-              : l10n.smsRelayTokenRequired,
-    'invalid_channel_id' => '请输入有效的通道 ID（4~64位字母数字或下划线）',
-    'invalid_cf_secret' => '隧道密钥格式无效，请提供 64 位 Hex 或 32 字节 Base64 密钥',
-    'invalid_chat_id' => l10n.smsRelayInvalidPrivateChat,
-    'private_chat_not_found' => l10n.smsRelayPrivateChatNotFound,
-    'telegram_request_failed' => l10n.smsRelayTelegramRequestFailed,
-    'permission_required' ||
-    'permission_denied' => l10n.smsRelayPermissionDenied,
-    _ => l10n.smsRelaySettingsFailed,
-  };
-
-  String _deliveryLabel(AppLocalizations l10n) {
-    if (_lastDeliveryError != null) {
-      return l10n.smsRelayDeliveryFailed(_lastDeliveryError!);
-    }
-    final deliveredAt = _lastDeliveryAtMillis;
-    if (deliveredAt == null) return l10n.smsRelayNoDelivery;
-    final time = DateTime.fromMillisecondsSinceEpoch(
-      deliveredAt,
-    ).toLocal().toString();
-    return l10n.smsRelayLastDelivery(time);
-  }
-
-  void _openSettings() {
-    unawaited(openAppSettings());
-  }
-
-  Widget _buildCardContainer({
-    required Widget child,
-    Color? color,
-    EdgeInsetsGeometry? padding = const EdgeInsets.all(16),
-    EdgeInsetsGeometry? margin,
-  }) {
-    final glass = AppSettings().enableGlassUi;
-    if (glass) {
-      return Padding(
-        padding: margin ?? EdgeInsets.zero,
-        child: GlassSurface(
-          radius: 20,
-          child: Container(
-            decoration: BoxDecoration(
-              color: color ?? Colors.white.withValues(alpha: 0.05),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(
-                color: Colors.white.withValues(alpha: 0.18),
-                width: 1,
-              ),
-            ),
-            padding: padding,
-            child: child,
-          ),
-        ),
-      );
-    }
-    return Card(
-      color: color,
-      margin: margin,
-      child: padding != null ? Padding(padding: padding, child: child) : child,
-    );
-  }
-
-  /// Secondary sections are folded by default: the page's primary job is
-  /// "forward SMS", and the card list had grown to five screens of controls the
-  /// user only needs occasionally.
-  Widget _buildCollapsibleCard({
-    required String title,
-    required IconData icon,
-    required bool expanded,
-    required VoidCallback onToggle,
-    required List<Widget> children,
-    String? subtitle,
-    List<Widget> actions = const <Widget>[],
-  }) {
-    final theme = Theme.of(context);
-    return _buildCardContainer(
-      padding: EdgeInsets.zero,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          InkWell(
-            onTap: onToggle,
-            borderRadius: BorderRadius.circular(20),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
-              child: Row(
-                children: [
-                  Icon(icon, color: theme.colorScheme.primary),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          title,
-                          style: theme.textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                        if (subtitle != null)
-                          Text(subtitle, style: theme.textTheme.bodySmall),
-                      ],
-                    ),
-                  ),
-                  ...actions,
-                  Icon(
-                    expanded ? Icons.expand_less : Icons.expand_more,
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ],
-              ),
-            ),
-          ),
-          if (expanded)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: children,
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildPermissionCard(AppLocalizations l10n) {
-    return _buildCardContainer(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            l10n.smsRelayPermissionRequired,
-            style: Theme.of(context).textTheme.titleMedium,
-          ),
-          const SizedBox(height: 8),
-          Text(l10n.smsRelayPermissionHelp),
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              FilledButton.icon(
-                onPressed: _requestingPermission ? null : _requestPermission,
-                icon: const Icon(Icons.sms_outlined),
-                label: Text(l10n.smsRelayGrantPermission),
-              ),
-              TextButton(
-                onPressed: _openSettings,
-                child: Text(l10n.openSettings),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildUnavailableCard(AppLocalizations l10n) {
-    return _buildCardContainer(
-      child: Text(l10n.smsRelayUnavailable),
-    );
-  }
-
-  Future<void> _refreshHistory() async {
-    try {
-      final history = await _service.loadHistory();
-      final configuration = await _service.loadConfiguration();
-      if (!mounted) return;
-      setState(() {
-        _history = history;
-        _lastDeliveryAtMillis = configuration.lastDeliveryAtMillis;
-        _lastDeliveryError = configuration.lastDeliveryError;
-        _barkLastDeliveryAtMillis = configuration.barkLastDeliveryAtMillis;
-        _barkLastDeliveryError = configuration.barkLastDeliveryError;
-      });
-    } catch (_) {}
-  }
-
-  Future<void> _deleteHistoryItem(String id) async {
-    try {
-      await _service.deleteHistoryItem(id);
-      await _refreshHistory();
-    } catch (_) {}
-  }
-
-  Future<void> _retryFailedHistory({String? id}) async {
-    try {
-      final count = await _service.retryFailedHistory(id: id);
-      await _refreshHistory();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              count > 0 ? '✅ 已成功补发 $count 条短信' : '⚠️ 补发未成功，请检查网络或 Bot 配置',
-            ),
-          ),
-        );
-      }
-    } catch (_) {}
-  }
-
-  Future<void> _clearAllHistory() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('清空短信转发记录'),
-        content: const Text('确定要删除所有本地保存的历史短信转发记录吗？此操作不可恢复。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('确认清空'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) return;
-    try {
-      await _service.clearHistory();
-      await _refreshHistory();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('已清空所有历史短信记录')),
-        );
-      }
-    } catch (_) {}
-  }
-
-  Future<void> _loadGatewayProfiles() async {
-    if (_loadingGatewayProfiles) return;
-    if (mounted) setState(() => _loadingGatewayProfiles = true);
-    try {
-      final st = await RemoteGatewayService.instance.status();
-      final list = await RemoteGatewayService.instance.listProfiles();
-      final gwConfig = await _service.loadGatewayConfiguration();
-      if (!mounted) return;
-      setState(() {
-        _gatewayProfiles = list;
-        _gatewayDefaultProfile = st['defaultProfile'] as String?;
-        _gatewayApiToken = gwConfig.apiToken;
-      });
-    } catch (_) {
-    } finally {
-      if (mounted) setState(() => _loadingGatewayProfiles = false);
-    }
-  }
-
-  Future<void> _downloadProfileFromUi({String? overrideCode}) async {
-    final code = (overrideCode ?? _activationCodeController.text).trim();
-    final cc = _confirmationCodeController.text.trim();
-    if (code.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请先输入 LPA:1\$... 激活码')),
-      );
-      return;
-    }
-    setState(() {
-      _downloadingProfile = true;
-      _remoteOpStatus = '⏳ 正在连接 SM-DP+ 服务器下载并写入 eUICC 芯片（约需 15~45 秒）...';
-    });
-    try {
-      final res = await RemoteGatewayService.instance.downloadProfile(
-        code,
-        confirmationCode: cc.isEmpty ? null : cc,
-        onStatus: (msg) {
-          if (mounted) setState(() => _remoteOpStatus = '⏳ $msg');
-        },
-      );
-      if (!mounted) return;
-      if (overrideCode == null) {
-        _activationCodeController.clear();
-        _confirmationCodeController.clear();
-      }
-      setState(() {
-        _remoteOpStatus = '✅ 下卡成功！ICCID: ${res['iccid'] ?? ''}';
-      });
-      await _loadGatewayProfiles();
-    } catch (e) {
-      if (mounted) {
-        setState(() => _remoteOpStatus = '❌ 下卡失败: $e');
-      }
-    } finally {
-      if (mounted) setState(() => _downloadingProfile = false);
-    }
-  }
-
-  Future<void> _switchProfileFromUi(String iccid, String alias) async {
-    setState(() {
-      _runningCardOp = true;
-      _remoteOpStatus = '⚡ 正在切换至【$alias】...';
-    });
-    try {
-      await RemoteGatewayService.instance.switchProfile(iccid);
-      if (!mounted) return;
-      setState(() {
-        _remoteOpStatus = '🔄 已切换至【$alias】，正在等待基带漫游搜网驻留...';
-      });
-      await _loadGatewayProfiles();
-    } catch (e) {
-      if (mounted) {
-        setState(() => _remoteOpStatus = '❌ 切卡失败: $e');
-      }
-    } finally {
-      if (mounted) setState(() => _runningCardOp = false);
-    }
-  }
-
-  Future<void> _setDefaultFromUi() async {
-    setState(() => _runningCardOp = true);
-    try {
-      final res = await RemoteGatewayService.instance.setDefaultProfile();
-      if (!mounted) return;
-      setState(() {
-        _gatewayDefaultProfile = res['defaultProfile'] as String?;
-        _remoteOpStatus = '✅ 已将【${res['defaultProfile']}】设为默认回滚主卡';
-      });
-    } catch (e) {
-      if (mounted) {
-        setState(() => _remoteOpStatus = '❌ 设定默认主卡失败: $e');
-      }
-    } finally {
-      if (mounted) setState(() => _runningCardOp = false);
-    }
-  }
-
-  Future<void> _deleteProfileFromUi(String iccid, String alias) async {
-    setState(() => _runningCardOp = true);
-    try {
-      final req = await RemoteGatewayService.instance.requestDeleteProfile(iccid);
-      final token = '${req['token'] ?? ''}';
-      if (!mounted) return;
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('⚠️ 确认永久删除 eSIM 卡片'),
-          content: Text(
-            '即将从物理 eUICC 芯片中彻底抹除以下卡片：\n\n'
-            '• 名称：$alias\n'
-            '• ICCID：$iccid\n'
-            '• 安全确认码：$token\n\n'
-            '删除后不可撤销（系统将自动向运营商服务器发送删除通知以释放二维码）。确定继续吗？',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              style: FilledButton.styleFrom(
-                backgroundColor: Theme.of(context).colorScheme.error,
-              ),
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('确认彻底删除'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true || !mounted) return;
-      setState(() => _remoteOpStatus = '⏳ 正在从芯片抹除【$alias】并同步通知服务器...');
-      await RemoteGatewayService.instance.confirmDeleteProfile(token);
-      if (!mounted) return;
-      setState(() => _remoteOpStatus = '🗑️ 已成功删除卡片【$alias】');
-      await _loadGatewayProfiles();
-    } catch (e) {
-      if (mounted) {
-        setState(() => _remoteOpStatus = '❌ 删卡失败: $e');
-      }
-    } finally {
-      if (mounted) setState(() => _runningCardOp = false);
-    }
-  }
-
-  String _formatHistoryTime(int millis) {
-    if (millis <= 0) return '';
-    final dt = DateTime.fromMillisecondsSinceEpoch(millis).toLocal();
-    String two(int n) => n.toString().padLeft(2, '0');
-    return '${dt.year}-${two(dt.month)}-${two(dt.day)} ${two(dt.hour)}:${two(dt.minute)}:${two(dt.second)}';
-  }
-
-  /// Settings for what the gateway does automatically on every profile switch:
-  /// turn mobile data off for the roaming card, and move the proxy node to the
-  /// card's country. Both are applied by RemoteGatewayService, so this card only
-  /// writes AppSettings.
-  Widget _buildLinkageCard() {
-    final theme = Theme.of(context);
-    final subtle = theme.colorScheme.onSurfaceVariant;
-    return _buildCollapsibleCard(
-      title: '切卡自动化',
-      icon: Icons.bolt_outlined,
-      expanded: _linkageExpanded,
-      onToggle: () => setState(() => _linkageExpanded = !_linkageExpanded),
-      subtitle: '开关即时生效，无需保存',
-      actions: [
-        if (_linkageStatus != null)
-          Padding(
-            padding: const EdgeInsets.only(right: 4),
-            child: Text(
-              _linkageStatus!,
-              style: TextStyle(
-                fontSize: 12,
-                color: _linkageStatusIsError
-                    ? theme.colorScheme.error
-                    : theme.colorScheme.primary,
-              ),
-            ),
-          ),
-      ],
-      children: [
-        Text(
-          '流量卫士只在这里；代理与定位的开关、节点和坐标都在各自的控制台里。',
-          style: TextStyle(fontSize: 12, color: subtle),
-        ),
-        const Divider(height: 24),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('流量卫士：切卡时关闭移动数据'),
-            subtitle: Text(
-              '需要特权构建（MODIFY_PHONE_STATE）或 root；都没有时只提示、不强制',
-              style: TextStyle(fontSize: 12, color: subtle),
-            ),
-            value: _guardEnabled,
-            onChanged: _linkageBusy
-                ? null
-                : (value) => _toggleLinkage(() => _guardEnabled = value),
-          ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('切回默认卡时恢复数据开关'),
-            subtitle: Text(
-              '按切卡前记录的状态还原，不会把主卡数据永久关掉',
-              style: TextStyle(fontSize: 12, color: subtle),
-            ),
-            value: _guardRestoreOnRevert,
-            onChanged: _linkageBusy
-                ? null
-                : (value) => _toggleLinkage(() => _guardRestoreOnRevert = value),
-          ),
-          const Divider(height: 24),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: OutlinedButton.icon(
-              onPressed: _openProxyConsole,
-              icon: const Icon(Icons.wifi_tethering, size: 16),
-              label: const Text('代理控制台（节点 / 策略组 / 联动开关）'),
-            ),
-          ),
-          const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: OutlinedButton.icon(
-              onPressed: _openLocationConsole,
-              icon: const Icon(Icons.my_location, size: 16),
-              label: const Text('虚拟定位控制台（坐标 / 通道 / 联动开关）'),
-            ),
-          ),
-      ],
-    );
-  }
-
-  Widget _buildHistoryCard(AppLocalizations l10n) {
-    final theme = Theme.of(context);
-    return _buildCollapsibleCard(
-      title: '历史短信转发记录 (${_history.length})',
-      icon: Icons.history_edu_outlined,
-      expanded: _historyExpanded,
-      onToggle: () => setState(() => _historyExpanded = !_historyExpanded),
-      subtitle: _deliveryLabel(l10n),
-      actions: [
-        IconButton(
-          onPressed: _refreshHistory,
-          tooltip: '刷新记录',
-          icon: const Icon(Icons.refresh, size: 20),
-        ),
-        if (_history.isNotEmpty)
-          IconButton(
-            onPressed: _clearAllHistory,
-            tooltip: '清空记录',
-            icon: Icon(
-              Icons.delete_sweep_outlined,
-              size: 20,
-              color: theme.colorScheme.error,
-            ),
-          ),
-      ],
-      children: [
-        if (_history.isEmpty)
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Text(
-              '暂无短信转发记录。收到新短信或发送测试消息后，此处会显示完整内容、发件号码与接收卡槽。',
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-          )
-        else
-          ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: _history.length,
-                separatorBuilder: (_, _) => const SizedBox(height: 10),
-                itemBuilder: (context, index) {
-                  final item = _history[index];
-                  final slotLabel = item.slotIndex != null ? 'SIM ${item.slotIndex! + 1}' : null;
-                  final originParts = <String>[
-                    ?slotLabel,
-                    ?item.carrierName,
-                  ];
-                  final originText = originParts.isEmpty ? '本机接收' : originParts.join(' · ');
-                  final statusText = item.delivered
-                      ? '已转发 (${item.mode == SmsRelayMode.telegram ? "Telegram" : item.mode == SmsRelayMode.cfWorker ? "CF Worker" : item.mode == SmsRelayMode.bark ? "Bark" : "Webhook"})'
-                      : '失败 (${item.errorCode ?? "error"})';
-                  return Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: item.delivered
-                            ? theme.colorScheme.outlineVariant.withValues(alpha: 0.5)
-                            : theme.colorScheme.error.withValues(alpha: 0.6),
-                      ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                '发件人: ${item.sender}',
-                                style: theme.textTheme.titleSmall?.copyWith(
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: item.delivered
-                                    ? Colors.green.withValues(alpha: 0.18)
-                                    : theme.colorScheme.errorContainer,
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                              child: Text(
-                                statusText,
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: item.delivered
-                                      ? Colors.greenAccent.shade200
-                                      : theme.colorScheme.onErrorContainer,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          '$originText · ${_formatHistoryTime(item.receivedAtMillis)}',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                            color: theme.colorScheme.surface.withValues(alpha: 0.7),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: SelectableText(
-                            item.body,
-                            style: theme.textTheme.bodyMedium,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Wrap(
-                          alignment: WrapAlignment.end,
-                          spacing: 4,
-                          children: [
-                            if (item.otp != null && item.otp!.isNotEmpty)
-                              FilledButton.tonalIcon(
-                                onPressed: () {
-                                  Clipboard.setData(ClipboardData(text: item.otp!));
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(content: Text('已复制验证码: ${item.otp}')),
-                                  );
-                                },
-                                icon: const Icon(Icons.key_outlined, size: 15),
-                                label: Text('复制验证码 ${item.otp}'),
-                              ),
-                            if (!item.delivered)
-                              TextButton.icon(
-                                onPressed: () => _retryFailedHistory(id: item.id),
-                                icon: const Icon(Icons.refresh, size: 16),
-                                label: const Text('重发'),
-                              ),
-                            TextButton.icon(
-                              onPressed: () {
-                                Clipboard.setData(ClipboardData(text: item.body));
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(content: Text('已复制短信内容')),
-                                );
-                              },
-                              icon: const Icon(Icons.copy_outlined, size: 16),
-                              label: const Text('复制全文'),
-                            ),
-                            TextButton.icon(
-                              onPressed: () => _deleteHistoryItem(item.id),
-                              icon: Icon(
-                                Icons.delete_outline,
-                                size: 16,
-                                color: theme.colorScheme.error,
-                              ),
-                              label: Text(
-                                '删除',
-                                style: TextStyle(color: theme.colorScheme.error),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              ),
-      ],
-    );
-  }
-
-  Widget _buildRemoteOpsCard() {
-    final theme = Theme.of(context);
-    final gateway = RemoteGatewayService.instance;
-    final apiUrl = gateway.apiUrl;
-    return _buildCollapsibleCard(
-      title: '远程下卡 / 切卡 / 删卡',
-      icon: Icons.cloud_sync_outlined,
-      expanded: _remoteOpsExpanded,
-      onToggle: () => setState(() => _remoteOpsExpanded = !_remoteOpsExpanded),
-      subtitle: gateway.isRunning
-          ? '🟢 网关运行中 · ${apiUrl ?? "http://127.0.0.1:8787/"}'
-          : '⚪ 网关待命（保存上方配置后自动启动）',
-      actions: [
-        IconButton(
-          onPressed: _loadingGatewayProfiles ? null : _loadGatewayProfiles,
-          tooltip: '刷新卡内列表与网关状态',
-          icon: _loadingGatewayProfiles
-              ? const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.refresh, size: 20),
-        ),
-      ],
-      children: [
-        if (apiUrl != null || (_gatewayApiToken?.isNotEmpty ?? false)) ...[
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              if (apiUrl != null)
-                OutlinedButton.icon(
-                  onPressed: () {
-                    Clipboard.setData(ClipboardData(text: apiUrl));
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text('已复制 Web 面板地址: $apiUrl')),
-                    );
-                  },
-                  icon: const Icon(Icons.link, size: 16),
-                  label: const Text('复制 Web 面板地址'),
-                ),
-              if (_gatewayApiToken != null && _gatewayApiToken!.isNotEmpty)
-                OutlinedButton.icon(
-                  onPressed: () {
-                    Clipboard.setData(ClipboardData(text: _gatewayApiToken!));
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('已复制 Web Bearer Token')),
-                    );
-                  },
-                  icon: const Icon(Icons.key_outlined, size: 16),
-                  label: const Text('复制 Web Token'),
-                ),
-            ],
-          ),
-        ],
-            const Divider(height: 24),
-            Text(
-              '📥 远程 / 快捷下卡 (Download eSIM)',
-              style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _activationCodeController,
-              enabled: !_downloadingProfile,
-              autocorrect: false,
-              decoration: const InputDecoration(
-                labelText: 'LPA 激活码 (LPA:1\$smdp.address\$matchingId)',
-                hintText: 'LPA:1\$rsp.truphone.com\$QRF-SPEEDTEST',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _confirmationCodeController,
-              enabled: !_downloadingProfile,
-              autocorrect: false,
-              decoration: const InputDecoration(
-                labelText: '确认码 Confirmation Code（选填）',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                FilledButton.icon(
-                  onPressed: _downloadingProfile ? null : _downloadProfileFromUi,
-                  icon: _downloadingProfile
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.download_outlined),
-                  label: const Text('立即下载安装 eSIM'),
-                ),
-                FilledButton.tonalIcon(
-                  onPressed: _downloadingProfile
-                      ? null
-                      : () {
-                          _activationCodeController.text =
-                              'LPA:1\$rsp.truphone.com\$QRF-SPEEDTEST';
-                          _downloadProfileFromUi(
-                            overrideCode: 'LPA:1\$rsp.truphone.com\$QRF-SPEEDTEST',
-                          );
-                        },
-                  icon: const Icon(Icons.rocket_launch_outlined),
-                  label: const Text('一键下载 Speedtest 公开测试 eSIM'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: _downloadingProfile
-                      ? null
-                      : () {
-                          _activationCodeController.text =
-                              'LPA:1\$rsp.truphone.com\$QRF-SPEEDTEST';
-                        },
-                  icon: const Icon(Icons.edit_note_outlined),
-                  label: const Text('填入 Speedtest 激活码'),
-                ),
-              ],
-            ),
-            if (_remoteOpStatus != null) ...[
-              const SizedBox(height: 10),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.secondaryContainer.withValues(alpha: 0.5),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Text(
-                  _remoteOpStatus!,
-                  style: theme.textTheme.bodySmall,
-                ),
-              ),
-            ],
-            const Divider(height: 24),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    '🗂️ 卡内 Profile 列表与安全删卡 (${_gatewayProfiles.length})',
-                    style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-                  ),
-                ),
-                TextButton.icon(
-                  onPressed: _loadingGatewayProfiles ? null : _loadGatewayProfiles,
-                  icon: const Icon(Icons.sim_card_outlined, size: 16),
-                  label: const Text('读取卡内列表'),
-                ),
-              ],
-            ),
-            if (_gatewayDefaultProfile != null)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Text(
-                  '🏠 当前默认回滚主卡: $_gatewayDefaultProfile',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.primary,
-                  ),
-                ),
-              ),
-            if (_gatewayProfiles.isEmpty)
-              Text(
-                '点击右上角“读取卡内列表”加载当前 eUICC 中的所有 Profile（也可直接在 Telegram 发送 /list、/download、/delete 操作）。',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              )
-            else
-              ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: _gatewayProfiles.length,
-                separatorBuilder: (_, _) => const SizedBox(height: 8),
-                itemBuilder: (context, index) {
-                  final p = _gatewayProfiles[index];
-                  final iccid = '${p['iccid'] ?? ''}';
-                  final alias = '${p['alias'] ?? iccid}';
-                  final suffix = '${p['iccidSuffix'] ?? ''}';
-                  final active = p['enabled'] == true;
-                  return Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                '[${index + 1}] ${active ? "🟢 " : "⚪ "}$alias',
-                                style: theme.textTheme.bodyMedium?.copyWith(
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              Text(
-                                '尾号 $suffix · ${active ? "当前激活中" : "未启用"}',
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: theme.colorScheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        if (active)
-                          OutlinedButton(
-                            onPressed: _runningCardOp ? null : _setDefaultFromUi,
-                            child: const Text('设为主卡'),
-                          )
-                        else ...[
-                          OutlinedButton(
-                            onPressed: _runningCardOp
-                                ? null
-                                : () => _switchProfileFromUi(iccid, alias),
-                            child: const Text('启用'),
-                          ),
-                          const SizedBox(width: 6),
-                          IconButton(
-                            tooltip: '删除此卡片（二步确认）',
-                            onPressed: _runningCardOp
-                                ? null
-                                : () => _deleteProfileFromUi(iccid, alias),
-                            icon: Icon(
-                              Icons.delete_forever_outlined,
-                              color: theme.colorScheme.error,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  );
-                },
-              ),
-            const Divider(height: 24),
-            Text(
-              '🤖 Telegram 远程下卡 / 删卡 / 切卡指令（点击可复制）：',
-              style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                for (final cmd in const [
-                  ('/help', '📋 帮助菜单 (/help)'),
-                  ('/list', '🗂️ 查卡列表 (/list)'),
-                  ('/status', '📡 基带状态 (/status)'),
-                  ('/use 1', '🔄 切卡 (/use <序号>)'),
-                  ('/back', '🏠 切回主卡 (/back)'),
-                  ('/default', '📌 设为主卡 (/default)'),
-                  ('/download LPA:1\$', '📥 远程下卡 (/download)'),
-                  ('/download_test', '🚀 下测试卡 (/download_test)'),
-                  ('/delete 2', '🗑️ 远程删卡 (/delete <序号>)'),
-                ])
-                  ActionChip(
-                    label: Text(cmd.$2, style: theme.textTheme.labelSmall),
-                    onPressed: () {
-                      Clipboard.setData(ClipboardData(text: cmd.$1));
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(content: Text('已复制 Telegram 指令: ${cmd.$1}')),
-                      );
-                    },
-                  ),
-              ],
-            ),
-      ],
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
-    return StyledHeaderScaffold(
-      title: l10n.smsRelayTitle,
-      subtitle: l10n.smsRelaySubtitle,
-      showBackButton: false,
-      actions: [
-        IconButton(
-          onPressed: _loading ? null : _load,
-          tooltip: l10n.refresh,
-          icon: const Icon(Icons.refresh),
-        ),
-      ],
-      body: ListView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.all(16),
-        children: [
-          _buildCardContainer(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(
-                  Icons.privacy_tip_outlined,
-                  color: Theme.of(context).colorScheme.primary,
-                ),
-                const SizedBox(width: 12),
-                Expanded(child: Text(l10n.smsRelayPrivacy)),
-              ],
-            ),
+    final compactTheme = smsRelayCompactTheme(Theme.of(context));
+    final settings = AppSettings();
+
+    return Theme(
+      data: compactTheme,
+      child: StyledHeaderScaffold(
+        title: l10n.smsRelayTitle,
+        subtitle: _headerSubtitle(),
+        showBackButton: false,
+        actions: [
+          IconButton(
+            key: const Key('sms_relay_privacy_button'),
+            onPressed: _showPrivacyDialog,
+            tooltip: '隐私与数据说明',
+            icon: const Icon(Icons.info_outline_rounded),
           ),
-          if (_loading)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 20),
-              child: Center(child: CircularProgressIndicator()),
-            )
-          else if (!_available)
-            _buildUnavailableCard(l10n)
-          else ...[
-            if (!_permissionGranted) _buildPermissionCard(l10n),
-            _buildCardContainer(
-              child: Column(
-                children: [
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(l10n.smsRelayForwardingEnabled),
-                      value: _enabled,
-                      onChanged: _onEnabledChanged,
-                    ),
-                    const SizedBox(height: 12),
-                    DropdownButtonFormField<String>(
-                      // ignore: deprecated_member_use
-                      value: _mode,
-                      decoration: InputDecoration(
-                        labelText: l10n.smsRelayDestination,
-                        border: const OutlineInputBorder(),
-                      ),
-                      items: [
-                        DropdownMenuItem(
-                          value: SmsRelayMode.webhook,
-                          child: Text(l10n.smsRelayWebhook),
-                        ),
-                        DropdownMenuItem(
-                          value: SmsRelayMode.telegram,
-                          child: Text(l10n.smsRelayTelegram),
-                        ),
-                        const DropdownMenuItem(
-                          value: SmsRelayMode.cfWorker,
-                          child: Text('Cloudflare 加密隧道 (Web接码)'),
-                        ),
-                      ],
-                      onChanged: _saving ? null : _onModeChanged,
-                    ),
-                    if (_mode == SmsRelayMode.webhook) ...[
-                      const SizedBox(height: 12),
-                      TextField(
-                        controller: _endpointController,
-                        keyboardType: TextInputType.url,
-                        autocorrect: false,
-                        textInputAction: TextInputAction.next,
-                        decoration: InputDecoration(
-                          labelText: l10n.smsRelayEndpoint,
-                          hintText: l10n.smsRelayEndpointHint,
-                          border: const OutlineInputBorder(),
-                        ),
-                      ),
-                    ] else if (_mode == SmsRelayMode.cfWorker) ...[
-                      const SizedBox(height: 12),
-                      Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: Theme.of(context).colorScheme.primaryContainer.withValues(alpha: 0.25),
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.3)),
-                        ),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Icon(Icons.shield_outlined, color: Theme.of(context).colorScheme.primary, size: 20),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                '端到端零知识加密：短信由手机本地 AES-256-GCM 加密，CF Worker 仅作盲中继。任意电脑/手机浏览器打开专属看板链接即可解密接码。',
-                                style: TextStyle(fontSize: 12.5, height: 1.45, color: Theme.of(context).colorScheme.onSurfaceVariant),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      TextField(
-                        controller: _endpointController,
-                        keyboardType: TextInputType.url,
-                        autocorrect: false,
-                        decoration: const InputDecoration(
-                          labelText: 'Cloudflare Worker 节点地址',
-                          hintText: 'https://nexus-relay.nexus-relay.workers.dev',
-                          border: OutlineInputBorder(),
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: TextField(
-                              controller: _cfChannelController,
-                              decoration: const InputDecoration(
-                                labelText: '通道 ID (Channel ID)',
-                                hintText: '如: ch_abc12345',
-                                border: OutlineInputBorder(),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          FilledButton.tonal(
-                            onPressed: _saving ? null : _generateRandomChannel,
-                            child: const Text('随机生成'),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                    ] else ...[
-                      const SizedBox(height: 12),
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(l10n.smsRelayTelegramSetupHelp),
-                      ),
-                      const SizedBox(height: 12),
-                    ],
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _tokenController,
-                            obscureText: true,
-                            autocorrect: false,
-                            enableSuggestions: false,
-                            textInputAction: TextInputAction.done,
-                            decoration: InputDecoration(
-                              labelText: _mode == SmsRelayMode.telegram
-                                  ? l10n.smsRelayBotToken
-                                  : _mode == SmsRelayMode.cfWorker
-                                      ? '隧道加密密钥 (AES-256 Secret Key)'
-                                      : l10n.smsRelayToken,
-                              hintText: _tokenConfigured
-                                  ? (_mode == SmsRelayMode.cfWorker ? '已加密保存，留空保持原密钥' : l10n.smsRelayTokenHint)
-                                  : null,
-                              border: const OutlineInputBorder(),
-                            ),
-                          ),
-                        ),
-                        if (_mode == SmsRelayMode.cfWorker) ...[
-                          const SizedBox(width: 8),
-                          FilledButton.tonal(
-                            onPressed: _saving ? null : _generateRandomSecret,
-                            child: const Text('生成密钥'),
-                          ),
-                        ],
-                      ],
-                    ),
-                    if (_tokenConfigured) ...[
-                      const SizedBox(height: 8),
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          _mode == SmsRelayMode.telegram
-                              ? l10n.smsRelayTelegramTokenStored
-                              : _mode == SmsRelayMode.cfWorker
-                                  ? '隧道加密密钥已使用 Android Keystore 硬件安全模块加密存储。'
-                                  : l10n.smsRelayTokenStored,
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                      ),
-                    ],
-                    if (_mode == SmsRelayMode.cfWorker) ...[
-                      const SizedBox(height: 14),
-                      Card(
-                        color: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                        child: Padding(
-                          padding: const EdgeInsets.all(14),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Icon(Icons.link_rounded, color: Theme.of(context).colorScheme.primary, size: 20),
-                                  const SizedBox(width: 6),
-                                  Text('网页专属接码看板链接', style: TextStyle(fontWeight: FontWeight.bold, color: Theme.of(context).colorScheme.onSurface)),
-                                ],
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                _getLiveWebUrl(),
-                                style: TextStyle(fontSize: 12, fontFamily: 'monospace', color: Theme.of(context).colorScheme.primary),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              const SizedBox(height: 12),
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 8,
-                                children: [
-                                  FilledButton.icon(
-                                    icon: const Icon(Icons.copy_rounded, size: 16),
-                                    label: const Text('复制链接'),
-                                    onPressed: () {
-                                      Clipboard.setData(ClipboardData(text: _getLiveWebUrl()));
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        const SnackBar(content: Text('接码看板专属链接已复制到剪贴板！')),
-                                      );
-                                    },
-                                  ),
-                                  OutlinedButton.icon(
-                                    icon: const Icon(Icons.open_in_browser_rounded, size: 16),
-                                    label: const Text('打开看板'),
-                                    onPressed: () async {
-                                      final uri = Uri.parse(_getLiveWebUrl());
-                                      await launchUrl(uri, mode: LaunchMode.externalApplication);
-                                    },
-                                  ),
-                                  OutlinedButton.icon(
-                                    icon: _testingCfWorker
-                                        ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
-                                        : const Icon(Icons.send_rounded, size: 16),
-                                    label: const Text('测试通道'),
-                                    onPressed: _saving || _testingCfWorker || !_cfTokenConfigured
-                                        ? null
-                                        : _testCfWorker,
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ],
-                    if (_mode == SmsRelayMode.telegram) ...[
-                      const SizedBox(height: 12),
-                      TextField(
-                        controller: _chatIdController,
-                        readOnly: _saving,
-                        keyboardType: const TextInputType.numberWithOptions(signed: true),
-                        autocorrect: false,
-                        decoration: InputDecoration(
-                          labelText: l10n.smsRelayPrivateChat,
-                          border: const OutlineInputBorder(),
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          OutlinedButton.icon(
-                            onPressed: _saving || _discoveringChat
-                                ? null
-                                : _discoverTelegramChat,
-                            icon: _discoveringChat
-                                ? const SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(Icons.person_search_outlined),
-                            label: Text(l10n.smsRelayFindPrivateChat),
-                          ),
-                          OutlinedButton.icon(
-                            onPressed:
-                                _saving ||
-                                    _testingTelegram ||
-                                    !_telegramTokenConfigured ||
-                                    _chatIdController.text.isEmpty
-                                ? null
-                                : _testTelegram,
-                            icon: _testingTelegram
-                                ? const SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(Icons.send_outlined),
-                            label: Text(l10n.smsRelayTestTelegram),
-                          ),
-                        ],
-                      ),
-                    ],
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: FilledButton.icon(
-                            onPressed: _saving ? null : _save,
-                            icon: _saving
-                                ? const SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(Icons.save_outlined),
-                            label: Text(l10n.smsRelaySave),
-                          ),
-                        ),
-                        if (_tokenConfigured) ...[
-                          const SizedBox(width: 8),
-                          IconButton(
-                            tooltip: l10n.smsRelayForgetToken,
-                            onPressed: _saving ? null : _clearToken,
-                            icon: const Icon(Icons.delete_outline),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ],
-                ),
-            ),
-            if (_error != null) ...[
-              const SizedBox(height: 8),
-              _buildCardContainer(
-                color: Theme.of(context).colorScheme.errorContainer.withValues(alpha: AppSettings().enableGlassUi ? 0.35 : 1.0),
-                child: Text(_errorMessage(l10n)),
-              ),
-            ],
-            const SizedBox(height: 12),
-            _buildBarkCard(),
-            const SizedBox(height: 12),
-            _buildHistoryCard(l10n),
-            const SizedBox(height: 12),
-            _buildLinkageCard(),
-            const SizedBox(height: 12),
-            _buildRemoteOpsCard(),
-          ],
+          IconButton(
+            onPressed: _loading ? null : _load,
+            tooltip: l10n.refresh,
+            icon: const Icon(Icons.refresh_rounded),
+          ),
         ],
+        body: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : !_available
+            ? Padding(
+                padding: const EdgeInsets.all(16),
+                child: SmsRelayCard(child: Text(l10n.smsRelayUnavailable)),
+              )
+            : Column(
+                children: [
+                  _buildSectionSwitcher(),
+                  if (!_permissionGranted) _buildPermissionBanner(l10n),
+                  Expanded(
+                    child: switch (_section) {
+                      SmsRelaySection.channels => RefreshIndicator(
+                        onRefresh: _load,
+                        child: SmsRelayChannelsTab(
+                          mode: _mode,
+                          enabled: _enabled,
+                          endpoint: _activeEndpoint,
+                          telegramChatId: _telegramChatId,
+                          cfChannelId: _cfChannelId,
+                          tokenConfigured: _tokenConfigured,
+                          lastDeliveryAtMillis: _lastDeliveryAtMillis,
+                          lastDeliveryError: _lastDeliveryError,
+                          primaryError: _primaryError,
+                          primaryBusy: _savingPrimary,
+                          primaryTesting: _testingPrimary,
+                          onPrimaryToggle: _onPrimaryToggle,
+                          onEditPrimary: _openPrimaryEditSheet,
+                          onTestPrimary: _testPrimaryChannel,
+                          onCopyCfWebUrl: _copyCfWebUrl,
+                          barkEnabled: _barkEnabled,
+                          barkServerUrl: _barkServerUrl,
+                          barkGroup: _barkGroup,
+                          barkKeyConfigured: _barkKeyConfigured,
+                          barkPushSms: _barkPushSms,
+                          barkPushCalls: _barkPushCalls,
+                          barkPushSwitch: _barkPushSwitch,
+                          barkPushBattery: _barkPushBattery,
+                          gatewayAvailable: _gatewayAvailable,
+                          barkLastDeliveryAtMillis: _barkLastDeliveryAtMillis,
+                          barkLastDeliveryError: _barkLastDeliveryError,
+                          barkError: _barkError,
+                          barkBusy: _savingBark,
+                          barkTesting: _testingBark,
+                          onBarkToggle: _onBarkToggle,
+                          onEditBark: _openBarkEditSheet,
+                          onTestBark: _testBark,
+                        ),
+                      ),
+                      SmsRelaySection.history => SmsRelayHistoryTab(
+                        history: _history,
+                        onRefresh: _refreshHistory,
+                        onClearAll: _clearAllHistory,
+                        onDeleteItem: _deleteHistoryItem,
+                        onRetryFailed: _retryFailedHistory,
+                      ),
+                      SmsRelaySection.gateway => SmsRelayGatewayTab(
+                        gatewayRunning: _gateway.isRunning,
+                        apiUrl: _gateway.apiUrl,
+                        gatewayApiToken: _gatewayApiToken,
+                        gatewayDefaultProfile: _gatewayDefaultProfile,
+                        gatewayProfiles: _gatewayProfiles,
+                        loadingGatewayProfiles: _loadingGatewayProfiles,
+                        telegramConfigured: _telegramTokenConfigured,
+                        guardEnabled: _guardEnabled,
+                        guardRestoreOnRevert: _guardRestoreOnRevert,
+                        linkageBusy: _linkageBusy,
+                        linkageStatus: _linkageStatus,
+                        linkageStatusIsError: _linkageStatusIsError,
+                        proxyLinkageEnabled: settings.proxyLinkageEnabled,
+                        locationLinkageEnabled:
+                            settings.mockLocationLinkageEnabled,
+                        onRefreshGateway: _loadGatewayProfiles,
+                        onGuardEnabledChanged: (v) =>
+                            _toggleLinkage(() => _guardEnabled = v),
+                        onGuardRestoreChanged: (v) =>
+                            _toggleLinkage(() => _guardRestoreOnRevert = v),
+                        onOpenProxyConsole: _openProxyConsole,
+                        onOpenLocationConsole: _openLocationConsole,
+                        onDownloadProfile: _downloadProfileFromSheet,
+                        onSwitchProfile: _switchProfileFromSheet,
+                        onSetDefaultProfile: _setDefaultFromSheet,
+                      ),
+                    },
+                  ),
+                ],
+              ),
       ),
     );
   }
