@@ -2,6 +2,15 @@
 
 All notable changes to **eSIM-Matrix** (formerly eUICC-Nexus, based on upstream NekokoLPA2) are documented in this file.
 
+## [1.4.9+160] - 2027-01-01
+
+### 🔧 修复 Wi-Fi 闪断同 IP 重连后 `:8787` 网关假死无法直连 (Fix `:8787` Gateway Zombie Listener After Wi-Fi Reconnect)
+- **修复局域网 / Tailscale `:8787` 监听假死导致 `eSIM-Matrix-Hub` 提示「直连被拒绝」的问题**（本版未改动 `magisk_template/`，已装特权版可直接免重启静默覆盖更新 APK）：
+  - 当手机 Wi-Fi 短暂断开并迅速重连且获得相同 DHCP IP 时，Android `netd` 会销毁旧网络上绑定的 `:8787` 监听 socket，而原先 `_refreshHttpServer()` 缺少 `onDone` 清理且在 IP 未变时直接短路跳过重建，导致进程仅剩 `127.0.0.1:8787` 监听、心跳仍上报局域网 IP 却持续拒绝外部直连；
+  - 为主监听与 `127.0.0.1` 回环监听补齐 `onDone` 异常断开清理与防抖自动重建机制，同时保持单连接非法请求（如向 HTTP 端口发送 TLS 握手）不误伤监听；
+  - 在每 20 秒 `_refreshHttpServer()` 刷新及 `start()` 重入前增加本机 TCP 端口存活自检与并发串行保护，即使底层 socket 被系统静默销毁且 IP 未变也能自动清理并重新绑定 `:8787`，并在 `stop()` 时等待刷新结束避免 socket 泄漏。
+- **补充单元测试**：在 `test/services/remote_gateway_dashboard_test.dart` 新增 `:8787` 监听异常关闭自动恢复、同 IP 静默假死探活重建及畸形报文容错回归测试。
+
 ## [1.4.9+159] - 2026-12-31
 
 ### ✉️ 消费保号自动发短信与远程外发短信网关 (Outbound SMS Gateway & Chargeable SMS Keep-Alive)

@@ -130,6 +130,10 @@ class RemoteGatewayService {
     UpdateService? updateService,
     AppUpdaterService? appUpdater,
     @visibleForTesting InternetAddress? bindAddress,
+    @visibleForTesting
+    Future<bool> Function(InternetAddress address, int port)?
+    listenerLivenessProbe,
+    @visibleForTesting Duration? unexpectedCloseRecoveryDelay,
     @visibleForTesting List<Duration>? autoRevertRetryBackoffs,
     @visibleForTesting Duration? statusProbeTimeout,
     @visibleForTesting Duration? readerOpTimeout,
@@ -140,6 +144,10 @@ class RemoteGatewayService {
        _updateService = updateService ?? UpdateService(),
        _appUpdater = appUpdater ?? AppUpdaterService.instance,
        _bindAddressOverride = bindAddress,
+       _listenerLivenessProbeOverride = listenerLivenessProbe,
+       _unexpectedCloseRecoveryDelay =
+           unexpectedCloseRecoveryDelay ??
+           _defaultUnexpectedCloseRecoveryDelay,
        _autoRevertRetryBackoffs =
            autoRevertRetryBackoffs ?? _defaultAutoRevertRetryBackoffs,
        _statusProbeTimeout =
@@ -188,6 +196,9 @@ class RemoteGatewayService {
   /// Tests bind the REST listener to loopback; production always derives the
   /// address from the Tailscale interface so the API never lands on mobile data.
   final InternetAddress? _bindAddressOverride;
+  final Future<bool> Function(InternetAddress address, int port)?
+  _listenerLivenessProbeOverride;
+  final Duration _unexpectedCloseRecoveryDelay;
   final List<Duration> _autoRevertRetryBackoffs;
   final Duration _statusProbeTimeout;
   final Duration _readerOpTimeout;
@@ -209,6 +220,17 @@ class RemoteGatewayService {
   HttpServer? _loopbackServer;
   String? _serverAddress;
   Timer? _serverRefreshTimer;
+  Timer? _serverRecoveryTimer;
+  Future<void>? _serverRefreshInFlight;
+  bool _serverRefreshRequested = false;
+  DateTime? _lastUnexpectedServerCloseAt;
+  static const Duration _listenerProbeTimeout = Duration(milliseconds: 800);
+  static const Duration _defaultUnexpectedCloseRecoveryDelay = Duration(
+    milliseconds: 400,
+  );
+  static const Duration _unexpectedCloseImmediateCooldown = Duration(
+    seconds: 3,
+  );
   Timer? _barkHealthTimer;
   Timer? _revertTimer;
   Timer? _basebandPollTimer;
@@ -290,6 +312,7 @@ class RemoteGatewayService {
           unawaited(_pollTelegram(_telegramPollGeneration));
         }
       }
+      unawaited(_refreshHttpServer());
       unawaited(_profiles.refreshNetworkStatus().catchError((Object _) {}));
       return;
     }
@@ -401,13 +424,22 @@ class RemoteGatewayService {
     _basebandPollTimer = null;
     _serverRefreshTimer?.cancel();
     _serverRefreshTimer = null;
+    _serverRecoveryTimer?.cancel();
+    _serverRecoveryTimer = null;
+    _lastUnexpectedServerCloseAt = null;
     await _networkSubscription?.cancel();
     _networkSubscription = null;
-    await _server?.close(force: true);
+    final refreshInFlight = _serverRefreshInFlight;
+    if (refreshInFlight != null) {
+      await refreshInFlight.catchError((Object _) {});
+    }
+    final previousServer = _server;
+    final previousLoopback = _loopbackServer;
     _server = null;
-    await _loopbackServer?.close(force: true);
     _loopbackServer = null;
     _serverAddress = null;
+    await _closeServerQuietly(previousServer);
+    await _closeServerQuietly(previousLoopback);
     _telegramHttpClient = _createTelegramHttpClient();
     await _smsRelay.stopGateway();
   }
@@ -2412,67 +2444,277 @@ class RemoteGatewayService {
     } catch (_) {}
   }
 
-  Future<void> _refreshHttpServer() async {
+  @visibleForTesting
+  Future<void> refreshHttpServerForTesting() => _refreshHttpServer();
+
+  @visibleForTesting
+  Future<void> closeServerSocketUnexpectedlyForTesting() async {
+    // Closes the underlying socket without clearing _server/_serverAddress so
+    // tests can reproduce Android netd tearing down the listener on Wi-Fi flap.
+    await _closeServerQuietly(_server);
+  }
+
+  Future<void> _closeServerQuietly(HttpServer? server) async {
+    if (server == null) return;
+    try {
+      await server.close(force: true);
+    } catch (_) {}
+  }
+
+  Future<bool> _probeListenerAlive(
+    InternetAddress address,
+    int targetPort,
+  ) async {
+    final override = _listenerLivenessProbeOverride;
+    if (override != null) {
+      try {
+        return await override(address, targetPort);
+      } catch (_) {
+        return false;
+      }
+    }
+    Socket? socket;
+    try {
+      socket = await Socket.connect(
+        address,
+        targetPort,
+        timeout: _listenerProbeTimeout,
+      );
+      return true;
+    } on SocketException catch (error) {
+      final code = error.osError?.errorCode;
+      if ((Platform.isAndroid || Platform.isLinux) &&
+          (code == 1 || code == 13)) {
+        // Outbound connect blocked by local OS policy (EPERM/EACCES) does not
+        // prove the listening socket is gone; keep the existing listener.
+        return true;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    } finally {
+      try {
+        socket?.destroy();
+      } catch (_) {}
+    }
+  }
+
+  void _attachServer(HttpServer server) {
+    server.listen(
+      (request) => unawaited(_handleHttpRequest(request)),
+      onError: (Object error) {
+        if (!_running) return;
+        if (!identical(_server, server) &&
+            !identical(_loopbackServer, server)) {
+          return;
+        }
+        // Per-connection malformed HTTP errors can surface here while the
+        // listening socket is still healthy; only log, and schedule a liveness
+        // check on transport-level socket errors.
+        _log.fine('REST listener stream error: $error');
+        if (error is SocketException) {
+          _scheduleServerRecovery();
+        }
+      },
+      onDone: () => _handleServerDone(server),
+      cancelOnError: false,
+    );
+  }
+
+  void _handleServerDone(HttpServer server) {
+    var detached = false;
+    if (identical(_server, server)) {
+      _server = null;
+      _serverAddress = null;
+      detached = true;
+    }
+    if (identical(_loopbackServer, server)) {
+      _loopbackServer = null;
+      detached = true;
+    }
+    if (!detached || !_running) return;
+    _log.warning('REST listener closed unexpectedly; scheduling recovery');
+    _scheduleServerRecovery();
+  }
+
+  void _scheduleServerRecovery() {
+    if (!_running) return;
+    if (_serverRecoveryTimer?.isActive ?? false) return;
+    final now = DateTime.now();
+    final last = _lastUnexpectedServerCloseAt;
+    if (last != null &&
+        now.difference(last) < _unexpectedCloseImmediateCooldown) {
+      // Avoid a tight rebind loop while the interface is flapping; the 20s
+      // periodic refresh timer will rebind once the link settles.
+      return;
+    }
+    _lastUnexpectedServerCloseAt = now;
+    _serverRecoveryTimer = Timer(_unexpectedCloseRecoveryDelay, () {
+      _serverRecoveryTimer = null;
+      if (_running) {
+        unawaited(_refreshHttpServer());
+      }
+    });
+  }
+
+  Future<void> _refreshHttpServer() {
+    if (!_running) return Future<void>.value();
+    final active = _serverRefreshInFlight;
+    if (active != null) {
+      _serverRefreshRequested = true;
+      return active;
+    }
+    final completer = Completer<void>();
+    _serverRefreshInFlight = completer.future;
+    unawaited(_runRefreshHttpServerLoop(completer));
+    return completer.future;
+  }
+
+  Future<void> _runRefreshHttpServerLoop(Completer<void> completer) async {
+    try {
+      do {
+        _serverRefreshRequested = false;
+        await _refreshHttpServerOnce();
+      } while (_serverRefreshRequested && _running);
+    } catch (error) {
+      _log.warning('REST listener refresh failed: $error');
+    } finally {
+      if (identical(_serverRefreshInFlight, completer.future)) {
+        _serverRefreshInFlight = null;
+      }
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    }
+  }
+
+  Future<void> _refreshHttpServerOnce() async {
     if (!_running) return;
     final address = _bindAddressOverride ?? await _findGatewayAddress();
+    if (!_running) return;
     // The loopback listener exists so `adb forward` and a local tunnel can reach
     // the gateway while the primary socket sits on a LAN address. Test files run
     // in parallel against the same fixed port, so a shared loopback socket there
     // silently routes one file's requests into another's service.
     final isTestProcess = Platform.environment['FLUTTER_TEST'] == 'true';
-    if (!isTestProcess &&
+    final wantsSeparateLoopback =
+        !isTestProcess &&
         _bindAddressOverride == null &&
+        address != null &&
+        address.address != InternetAddress.loopbackIPv4.address;
+    var loopbackVerified = false;
+
+    if (wantsSeparateLoopback &&
         _loopbackServer == null &&
-        address?.address != InternetAddress.loopbackIPv4.address) {
+        _server != null &&
+        _serverAddress == InternetAddress.loopbackIPv4.address) {
+      // Keep the existing 127.0.0.1:8787 socket as _loopbackServer when LAN/Tailscale returns.
+      final candidate = _server;
+      final loopbackAlive = await _probeListenerAlive(
+        InternetAddress.loopbackIPv4,
+        port,
+      );
+      if (!_running) return;
+      if (loopbackAlive && identical(_server, candidate)) {
+        _loopbackServer = candidate;
+        _server = null;
+        _serverAddress = null;
+        loopbackVerified = true;
+      } else if (identical(_server, candidate)) {
+        _server = null;
+        _serverAddress = null;
+        await _closeServerQuietly(candidate);
+        if (!_running) return;
+      }
+    }
+
+    if (wantsSeparateLoopback &&
+        _loopbackServer != null &&
+        !loopbackVerified) {
+      final candidate = _loopbackServer;
+      final loopbackAlive = await _probeListenerAlive(
+        InternetAddress.loopbackIPv4,
+        port,
+      );
+      if (!_running) return;
+      if (!loopbackAlive && identical(_loopbackServer, candidate)) {
+        _log.warning('Loopback REST listener stopped responding; rebinding');
+        _loopbackServer = null;
+        await _closeServerQuietly(candidate);
+        if (!_running) return;
+      }
+    }
+
+    if (wantsSeparateLoopback && _loopbackServer == null) {
       try {
         final lo = await HttpServer.bind(
           InternetAddress.loopbackIPv4,
           port,
           shared: false,
         );
+        if (!_running) {
+          await _closeServerQuietly(lo);
+          return;
+        }
         _loopbackServer = lo;
-        lo.listen(
-          (request) => unawaited(_handleHttpRequest(request)),
-          onError: (Object _) {},
-        );
+        _attachServer(lo);
       } catch (_) {}
     }
+
     // _serverAddress holds the textual form; comparing an InternetAddress to it
     // never matched, so the listener was torn down and rebound every refresh.
-    if (address?.address == _serverAddress && _server != null) return;
-    if (!isTestProcess &&
-        _bindAddressOverride == null &&
-        _loopbackServer == null &&
-        _server != null &&
-        _serverAddress == InternetAddress.loopbackIPv4.address &&
-        address != null &&
-        address.address != InternetAddress.loopbackIPv4.address) {
-      // Keep the existing 127.0.0.1:8787 socket as _loopbackServer when LAN/Tailscale returns.
-      _loopbackServer = _server;
-      _server = null;
-      _serverAddress = null;
-    } else {
-      await _server?.close(force: true);
-      _server = null;
-      _serverAddress = null;
+    // Even when the IP is unchanged (e.g. Wi-Fi reconnects with the same DHCP
+    // lease after Android netd destroyed the old socket), verify the listener
+    // is still accepting connections before short-circuiting.
+    if (address != null &&
+        address.address == _serverAddress &&
+        _server != null) {
+      final candidate = _server;
+      final alive = await _probeListenerAlive(address, port);
+      if (!_running) return;
+      if (alive && identical(_server, candidate)) return;
+      _log.warning(
+        'REST listener on ${address.address}:$port is unreachable; rebinding',
+      );
     }
+
+    final previous = _server;
+    _server = null;
+    _serverAddress = null;
+    await _closeServerQuietly(previous);
+    if (!_running) return;
+
     if (address == null) return;
     if (address.address == InternetAddress.loopbackIPv4.address &&
         _loopbackServer != null) {
       // Promote existing loopback socket instead of failing with EADDRINUSE on 127.0.0.1:8787.
-      _server = _loopbackServer;
-      _loopbackServer = null;
-      _serverAddress = address.address;
-      return;
+      final candidate = _loopbackServer;
+      final loopbackAlive = await _probeListenerAlive(
+        InternetAddress.loopbackIPv4,
+        port,
+      );
+      if (!_running) return;
+      if (loopbackAlive && identical(_loopbackServer, candidate)) {
+        _server = candidate;
+        _loopbackServer = null;
+        _serverAddress = address.address;
+        return;
+      }
+      if (identical(_loopbackServer, candidate)) {
+        _loopbackServer = null;
+        await _closeServerQuietly(candidate);
+        if (!_running) return;
+      }
     }
     try {
       final server = await HttpServer.bind(address, port, shared: false);
+      if (!_running) {
+        await _closeServerQuietly(server);
+        return;
+      }
       _server = server;
       _serverAddress = address.address;
-      server.listen(
-        (request) => unawaited(_handleHttpRequest(request)),
-        onError: (Object _) {},
-      );
+      _attachServer(server);
     } catch (_) {
       _log.warning('REST listener could not bind to ${address.address}');
     }

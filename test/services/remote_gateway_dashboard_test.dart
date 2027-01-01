@@ -757,6 +757,143 @@ void main() {
       expect(sw.elapsedMilliseconds, lessThan(3000));
     });
   });
+
+  group('HTTP listener recovery', () {
+    late _Profiles profiles;
+    late _Relay relay;
+    RemoteGatewayService? service;
+
+    setUp(() async {
+      SharedPreferences.setMockInitialValues({});
+      await AppSettings().setDataGuardEnabled(true);
+      await AppSettings().setProxyLinkageEnabled(false);
+      profiles = _Profiles();
+      relay = _Relay();
+    });
+
+    tearDown(() async {
+      await service?.stop();
+      service = null;
+    });
+
+    Future<int> fetchRootStatus() async {
+      final client = HttpClient();
+      try {
+        final request = await client.getUrl(
+          Uri.parse('http://127.0.0.1:${RemoteGatewayService.port}/'),
+        );
+        request.headers.set(HttpHeaders.connectionHeader, 'close');
+        final response = await request.close();
+        await response.drain<void>();
+        return response.statusCode;
+      } finally {
+        client.close(force: true);
+      }
+    }
+
+    test(
+      'unexpected socket close automatically rebinds on the same IP',
+      () async {
+        final gw = RemoteGatewayService(
+          smsRelay: relay,
+          profiles: profiles,
+          bindAddress: InternetAddress.loopbackIPv4,
+          unexpectedCloseRecoveryDelay: const Duration(milliseconds: 120),
+        );
+        service = gw;
+        await gw.start();
+        expect(await fetchRootStatus(), HttpStatus.ok);
+
+        await gw.closeServerSocketUnexpectedlyForTesting();
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(gw.apiUrl, isNull);
+
+        var recovered = false;
+        final deadline = DateTime.now().add(const Duration(seconds: 2));
+        while (DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 40));
+          try {
+            if (await fetchRootStatus() == HttpStatus.ok) {
+              recovered = true;
+              break;
+            }
+          } catch (_) {}
+        }
+        expect(recovered, isTrue);
+        expect(gw.apiUrl, 'http://127.0.0.1:${RemoteGatewayService.port}/');
+      },
+    );
+
+    test(
+      'silent zombie listener with unchanged IP is detected by liveness probe and rebound',
+      () async {
+        var simulateDead = false;
+        var probeCalls = 0;
+        final gw = RemoteGatewayService(
+          smsRelay: relay,
+          profiles: profiles,
+          bindAddress: InternetAddress.loopbackIPv4,
+          listenerLivenessProbe: (address, targetPort) async {
+            probeCalls++;
+            expect(address, InternetAddress.loopbackIPv4);
+            expect(targetPort, RemoteGatewayService.port);
+            return !simulateDead;
+          },
+        );
+        service = gw;
+        await gw.start();
+        expect(probeCalls, 0);
+        expect(await fetchRootStatus(), HttpStatus.ok);
+
+        // Healthy refresh keeps the existing listener after probing.
+        await gw.refreshHttpServerForTesting();
+        expect(probeCalls, 1);
+        expect(await fetchRootStatus(), HttpStatus.ok);
+
+        // Failed liveness probe forces close + rebind even when IP is identical.
+        simulateDead = true;
+        await gw.refreshHttpServerForTesting();
+        expect(probeCalls, 2);
+        expect(gw.apiUrl, 'http://127.0.0.1:${RemoteGatewayService.port}/');
+        expect(await fetchRootStatus(), HttpStatus.ok);
+      },
+    );
+
+    test(
+      'default TCP liveness probe keeps healthy listener alive and survives malformed client input',
+      () async {
+        final gw = RemoteGatewayService(
+          smsRelay: relay,
+          profiles: profiles,
+          bindAddress: InternetAddress.loopbackIPv4,
+        );
+        service = gw;
+        await gw.start();
+        expect(await fetchRootStatus(), HttpStatus.ok);
+
+        // Exercises the real Socket.connect liveness probe against loopback.
+        await gw.refreshHttpServerForTesting();
+        await gw.refreshHttpServerForTesting();
+        expect(await fetchRootStatus(), HttpStatus.ok);
+
+        // Send a raw TLS-like ClientHello to trigger HttpException on onError;
+        // the listener must stay up and keep serving valid HTTP requests.
+        final raw = await Socket.connect(
+          InternetAddress.loopbackIPv4,
+          RemoteGatewayService.port,
+        );
+        try {
+          raw.add(const <int>[0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00]);
+          await raw.flush().catchError((Object _) {});
+        } finally {
+          raw.destroy();
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        expect(await fetchRootStatus(), HttpStatus.ok);
+      },
+    );
+  });
 }
 
 class _Profiles implements RemoteProfileControl {
