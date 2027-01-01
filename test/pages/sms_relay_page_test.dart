@@ -473,7 +473,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(tgTile);
     await tester.pumpAndSettle();
-    expect(find.text('Telegram 远程指令速查'), findsOneWidget);
+    expect(find.text('Telegram 远程指令速查'), findsNWidgets(2));
     expect(find.text('/list'), findsOneWidget);
     await tester.tap(find.byTooltip('关闭'));
     await tester.pumpAndSettle();
