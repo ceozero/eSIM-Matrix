@@ -211,4 +211,76 @@ class AppUpdateValidationTest {
                 .contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE"),
         )
     }
+
+    @Test
+    fun detectsOemPrivilegedInstallPolicyRejectionsForFallback() {
+        // MIUI/HyperOS PKMSImpl rejection even when INSTALL_PACKAGES is granted
+        assertTrue(
+            AppUpdateValidation.shouldFallbackFromPrivilegedInstall(
+                3,
+                "INSTALL_FAILED_ABORTED: Permission denied",
+            ),
+        )
+        assertTrue(AppUpdateValidation.shouldFallbackFromPrivilegedInstall(-1, null))
+        assertTrue(
+            AppUpdateValidation.shouldFallbackFromPrivilegedInstall(
+                2,
+                "INSTALL_FAILED_USER_RESTRICTED",
+            ),
+        )
+        assertTrue(
+            AppUpdateValidation.shouldFallbackFromPrivilegedInstall(
+                1,
+                "SecurityException: installer not allowed",
+            ),
+        )
+
+        // Genuine package/device errors or user cancellations must not silently retry
+        assertFalse(AppUpdateValidation.shouldFallbackFromPrivilegedInstall(0, null))
+        assertFalse(AppUpdateValidation.shouldFallbackFromPrivilegedInstall(3, "User cancelled"))
+        assertFalse(AppUpdateValidation.shouldFallbackFromPrivilegedInstall(4, "INSTALL_PARSE_FAILED"))
+        assertFalse(
+            AppUpdateValidation.shouldFallbackFromPrivilegedInstall(
+                5,
+                "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
+            ),
+        )
+        assertFalse(AppUpdateValidation.shouldFallbackFromPrivilegedInstall(6, "No space left"))
+        assertFalse(AppUpdateValidation.shouldFallbackFromPrivilegedInstall(7, "ABI mismatch"))
+    }
+
+    @Test
+    fun ordersPrivilegedInstallFallbacksRootThenConfirmThenSystemInstaller() {
+        assertEquals(
+            "apk_root",
+            AppUpdateValidation.selectPrivilegedFallbackMode(
+                hasRoot = true,
+                hasConfirmIntent = true,
+                canRequestPackageInstalls = true,
+            ),
+        )
+        assertEquals(
+            "confirm_intent",
+            AppUpdateValidation.selectPrivilegedFallbackMode(
+                hasRoot = false,
+                hasConfirmIntent = true,
+                canRequestPackageInstalls = true,
+            ),
+        )
+        assertEquals(
+            "apk_system_installer",
+            AppUpdateValidation.selectPrivilegedFallbackMode(
+                hasRoot = false,
+                hasConfirmIntent = false,
+                canRequestPackageInstalls = true,
+            ),
+        )
+        assertNull(
+            AppUpdateValidation.selectPrivilegedFallbackMode(
+                hasRoot = false,
+                hasConfirmIntent = false,
+                canRequestPackageInstalls = false,
+            ),
+        )
+    }
 }

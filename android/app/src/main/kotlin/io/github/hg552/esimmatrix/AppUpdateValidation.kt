@@ -85,6 +85,47 @@ internal object AppUpdateValidation {
         return if (detail.isNotEmpty()) "$reason：$detail" else reason
     }
 
+    /**
+     * Whether a failed `apk_privileged` (`PackageInstaller`) status reflects an
+     * OEM ROM policy/whitelist restriction (e.g. MIUI/HyperOS `PKMSImpl`
+     * returning `STATUS_FAILURE_ABORTED: Permission denied` even when
+     * `INSTALL_PACKAGES` is granted) that can succeed via `apk_root` or
+     * `apk_system_installer`.
+     */
+    fun shouldFallbackFromPrivilegedInstall(
+        status: Int,
+        statusMessage: String?,
+    ): Boolean {
+        if (status == -1 || status == 2) return true
+        if (status == 1 || status == 3) {
+            val msg = statusMessage?.trim()?.lowercase().orEmpty()
+            return msg.contains("permission denied") ||
+                msg.contains("not allowed") ||
+                msg.contains("security") ||
+                msg.contains("restricted") ||
+                msg.contains("denied")
+        }
+        return false
+    }
+
+    /**
+     * Chooses the fallback strategy when an OEM ROM blocks `apk_privileged`:
+     * 1) `apk_root` (still silent & reboot-free via detached `su` + `pm install -r`)
+     * 2) `confirm_intent` (PackageInstaller's own confirmation activity)
+     * 3) `apk_system_installer` (FileProvider hand-off to system installer UI)
+     */
+    fun selectPrivilegedFallbackMode(
+        hasRoot: Boolean,
+        hasConfirmIntent: Boolean,
+        canRequestPackageInstalls: Boolean,
+    ): String? =
+        when {
+            hasRoot -> "apk_root"
+            hasConfirmIntent -> "confirm_intent"
+            canRequestPackageInstalls -> "apk_system_installer"
+            else -> null
+        }
+
     /** Extracts the lowercase host from an HTTPS URL, rejecting userinfo spoofing. */
     private fun extractHttpsHost(url: String?): String? {
         if (url.isNullOrBlank()) return null

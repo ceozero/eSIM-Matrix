@@ -2,6 +2,15 @@
 
 All notable changes to **eSIM-Matrix** (formerly eUICC-Nexus, based on upstream NekokoLPA2) are documented in this file.
 
+## [1.4.9+161] - 2027-01-01
+
+### 🛠️ 修复 MIUI / HyperOS 等魔改 ROM 拦截特权静默安装导致一键更新失败 (Auto-Fallback When OEM ROM Rejects `apk_privileged`)
+- **修复一键更新 APK 报 `INSTALL_FAILED_ABORTED: Permission denied` 的问题**（本版未改动 `magisk_template/`，支持直接覆盖更新免重启）：
+  - 在 MIUI / HyperOS 等系统上，即使应用已处于 `/system/priv-app` 且获得 `android.permission.INSTALL_PACKAGES`，系统 `PKMSImpl.assertCallerAndPackage()` 仍会因安装器白名单校验返回 `STATUS_FAILURE_ABORTED (3): Permission denied`（或 `STATUS_FAILURE_BLOCKED` / `SecurityException`）；
+  - `AppUpdateValidation` 新增 OEM 策略拒绝识别（`shouldFallbackFromPrivilegedInstall`）与降级策略选择（`selectPrivilegedFallbackMode`），`AppUpdaterPlugin` 在遇到 ROM 策略拒绝时不再直接中止，而是复用已下载校验好的 APK 自动无缝回退至 **Root 免重启静默安装（`apk_root`）** → **系统确认弹窗** → **系统安装器界面（`apk_system_installer`）**，并在拉起系统安装器时保留临时 APK 防止被 `finally` 提前删除；
+  - 真正的包损坏、签名冲突、空间不足或用户主动取消仍会直接报错不误重试。
+- **补充 Kotlin 单元测试**：在 `AppUpdateValidationTest` 新增 MIUI/HyperOS 策略拦截识别、合法包错误不误回退及三级回退顺序测试。
+
 ## [1.4.9+160] - 2027-01-01
 
 ### 🔧 修复 Wi-Fi 闪断同 IP 重连后 `:8787` 网关假死无法直连 (Fix `:8787` Gateway Zombie Listener After Wi-Fi Reconnect)

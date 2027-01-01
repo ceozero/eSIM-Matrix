@@ -628,42 +628,113 @@ class AppUpdaterPlugin :
 
         var sessionId = -1
         var committed = false
+        var preserveApkForSystemInstaller = false
         val resultRef = AtomicReference<AppUpdateInstallReceiver.InstallCallbackResult?>()
         val latch = CountDownLatch(1)
 
-        try {
-            sessionId = installer.createSession(params)
-            AppUpdateInstallReceiver.registerCallback(sessionId) { cb ->
-                resultRef.set(cb)
-                latch.countDown()
-            }
-            if (relaunchActivity) {
-                AppUpdateInstallReceiver.markPendingRelaunch(ctx)
-            } else {
-                AppUpdateInstallReceiver.clearPendingRelaunch(ctx)
-            }
-
-            installer.openSession(sessionId).use { session ->
-                session.openWrite("base.apk", 0L, apkFile.length()).use { out ->
-                    apkFile.inputStream().use { input ->
-                        input.copyTo(out, bufferSize = 64 * 1024)
+        fun tryFallbackFromPrivileged(
+            reasonLog: String,
+            confirmIntent: Intent? = null,
+            abandonSession: Boolean = false,
+            fallbackErrorMessage: String,
+        ) {
+            AppUpdateInstallReceiver.clearPendingRelaunch(ctx)
+            val fallbackProbe = probeRootEnvironment()
+            val fallbackMode =
+                AppUpdateValidation.selectPrivilegedFallbackMode(
+                    hasRoot = fallbackProbe.hasRoot && apkFile.exists(),
+                    hasConfirmIntent = confirmIntent != null,
+                    canRequestPackageInstalls = canRequestPackageInstalls(ctx) && apkFile.exists(),
+                )
+            when (fallbackMode) {
+                "apk_root" -> {
+                    if (abandonSession && sessionId >= 0) {
+                        runCatching { installer.abandonSession(sessionId) }
                     }
-                    session.fsync(out)
+                    Log.w(TAG, "$reasonLog; falling back to Root install")
+                    state =
+                        state.copy(
+                            mode = "apk_root",
+                            phase = "installing",
+                            message = "系统 ROM 拦截了特权静默安装，已自动切换为 Root 免重启覆盖安装…",
+                            updatedAtMillis = System.currentTimeMillis(),
+                        )
+                    installApkViaRoot(ctx, apkFile, relaunchActivity)
                 }
-                val callbackIntent =
-                    Intent(ctx, AppUpdateInstallReceiver::class.java).apply {
-                        action = AppUpdateInstallReceiver.ACTION_INSTALL_STATUS
+                "confirm_intent" -> {
+                    val intent = confirmIntent ?: throw IllegalStateException(fallbackErrorMessage)
+                    Log.w(TAG, "$reasonLog; launching PackageInstaller confirmation UI")
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    launchIntentOnMain(ctx, intent)
+                    state =
+                        state.copy(
+                            phase = "installer_opened",
+                            message = "当前系统 ROM 限制了特权静默安装，已拉起确认界面（授予 Root 可完全绕过）",
+                            updatedAtMillis = System.currentTimeMillis(),
+                        )
+                }
+                "apk_system_installer" -> {
+                    if (abandonSession && sessionId >= 0) {
+                        runCatching { installer.abandonSession(sessionId) }
                     }
-                val piFlags =
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-                    } else {
-                        PendingIntent.FLAG_UPDATE_CURRENT
+                    Log.w(TAG, "$reasonLog; falling back to system installer UI")
+                    openSystemInstaller(ctx, apkFile)
+                    preserveApkForSystemInstaller = true
+                    state =
+                        state.copy(
+                            mode = "apk_system_installer",
+                            phase = "installer_opened",
+                            message = "当前系统 ROM 限制了特权静默安装，已自动拉起系统安装器确认界面（授予 Root 可完全静默）",
+                            updatedAtMillis = System.currentTimeMillis(),
+                        )
+                }
+                else -> throw IllegalStateException(fallbackErrorMessage)
+            }
+        }
+
+        try {
+            try {
+                sessionId = installer.createSession(params)
+                AppUpdateInstallReceiver.registerCallback(sessionId) { cb ->
+                    resultRef.set(cb)
+                    latch.countDown()
+                }
+                if (relaunchActivity) {
+                    AppUpdateInstallReceiver.markPendingRelaunch(ctx)
+                } else {
+                    AppUpdateInstallReceiver.clearPendingRelaunch(ctx)
+                }
+
+                installer.openSession(sessionId).use { session ->
+                    session.openWrite("base.apk", 0L, apkFile.length()).use { out ->
+                        apkFile.inputStream().use { input ->
+                            input.copyTo(out, bufferSize = 64 * 1024)
+                        }
+                        session.fsync(out)
                     }
-                val pendingIntent =
-                    PendingIntent.getBroadcast(ctx, sessionId, callbackIntent, piFlags)
-                session.commit(pendingIntent.intentSender)
-                committed = true
+                    val callbackIntent =
+                        Intent(ctx, AppUpdateInstallReceiver::class.java).apply {
+                            action = AppUpdateInstallReceiver.ACTION_INSTALL_STATUS
+                        }
+                    val piFlags =
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                        } else {
+                            PendingIntent.FLAG_UPDATE_CURRENT
+                        }
+                    val pendingIntent =
+                        PendingIntent.getBroadcast(ctx, sessionId, callbackIntent, piFlags)
+                    session.commit(pendingIntent.intentSender)
+                    committed = true
+                }
+            } catch (e: SecurityException) {
+                tryFallbackFromPrivileged(
+                    reasonLog = "Privileged PackageInstaller threw SecurityException (${e.message})",
+                    abandonSession = !committed,
+                    fallbackErrorMessage =
+                        "系统特权静默安装被 ROM 拒绝（${e.message ?: "SecurityException"}）；请授予 App Root 权限或开启「安装未知应用」后重试",
+                )
+                return
             }
 
             // On silent success Android kills and replaces our process mid-wait;
@@ -674,39 +745,36 @@ class AppUpdaterPlugin :
                 throw IllegalStateException("系统特权静默安装超时，请重试或改用 Root 静默安装")
             }
             val res = resultRef.get() ?: return
-            when (res.status) {
-                PackageInstaller.STATUS_SUCCESS -> return
-                PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                    AppUpdateInstallReceiver.clearPendingRelaunch(ctx)
-                    // Some OEM ROMs (e.g. strict MIUI/HyperOS) may still ask for user
-                    // confirmation despite INSTALL_PACKAGES; try Root fallback if available.
-                    val fallbackProbe = probeRootEnvironment()
-                    if (fallbackProbe.hasRoot && apkFile.exists()) {
-                        runCatching { installer.abandonSession(sessionId) }
-                        Log.w(TAG, "Privileged PackageInstaller requested user action; falling back to Root install")
-                        state =
-                            state.copy(
-                                mode = "apk_root",
-                                phase = "installing",
-                                message = "系统 ROM 要求特权安装确认，已自动切换为 Root 免重启覆盖安装…",
-                                updatedAtMillis = System.currentTimeMillis(),
-                            )
-                        installApkViaRoot(ctx, apkFile, relaunchActivity)
-                        return
-                    }
-                    val confirmIntent = res.confirmIntent
-                    if (confirmIntent != null) {
-                        confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        launchIntentOnMain(ctx, confirmIntent)
-                        state =
-                            state.copy(
-                                phase = "installer_opened",
-                                message = "当前系统 ROM 限制了特权静默安装，已拉起确认界面（授予 Root 可完全绕过）",
-                                updatedAtMillis = System.currentTimeMillis(),
-                            )
-                        return
-                    }
-                    throw IllegalStateException("当前系统 ROM 要求人工确认安装，且未返回确认窗口（授予 Root 可绕过）")
+            when {
+                res.status == PackageInstaller.STATUS_SUCCESS -> return
+                AppUpdateValidation.shouldFallbackFromPrivilegedInstall(
+                    res.status,
+                    res.statusMessage,
+                ) -> {
+                    val formatted =
+                        AppUpdateValidation.formatPackageInstallerFailure(
+                            res.status,
+                            res.statusMessage,
+                        )
+                    val baseError =
+                        if (res.status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                            "当前系统 ROM 要求人工确认安装，且未开启「安装未知应用」或 Root 授权"
+                        } else {
+                            "$formatted（当前系统 ROM 如 MIUI/HyperOS 限制非系统签名特权静默安装，请授予 Root 权限或开启「安装未知应用」后重试）"
+                        }
+                    tryFallbackFromPrivileged(
+                        reasonLog =
+                            "Privileged PackageInstaller rejected (status=${res.status}, msg=${res.statusMessage ?: ""})",
+                        confirmIntent =
+                            if (res.status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                                res.confirmIntent
+                            } else {
+                                null
+                            },
+                        abandonSession = res.status == PackageInstaller.STATUS_PENDING_USER_ACTION,
+                        fallbackErrorMessage = baseError,
+                    )
+                    return
                 }
                 else -> {
                     AppUpdateInstallReceiver.clearPendingRelaunch(ctx)
@@ -728,7 +796,7 @@ class AppUpdaterPlugin :
             if (sessionId >= 0) {
                 AppUpdateInstallReceiver.unregisterCallback(sessionId)
             }
-            if (apkFile.exists()) {
+            if (!preserveApkForSystemInstaller && apkFile.exists()) {
                 apkFile.delete()
             }
         }
