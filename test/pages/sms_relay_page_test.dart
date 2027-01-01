@@ -379,6 +379,7 @@ void main() {
 
     final barkEdit = find.byKey(const Key('bark_edit_button'));
     await tester.ensureVisible(barkEdit);
+    await tester.pumpAndSettle();
     await tester.tap(barkEdit);
     await tester.pumpAndSettle();
 
@@ -469,6 +470,7 @@ void main() {
 
     final tgTile = find.byKey(const Key('gateway_telegram_commands_tile'));
     await tester.ensureVisible(tgTile);
+    await tester.pumpAndSettle();
     await tester.tap(tgTile);
     await tester.pumpAndSettle();
     expect(find.text('Telegram 远程指令速查'), findsOneWidget);
@@ -478,6 +480,7 @@ void main() {
 
     final changeDefault = find.byKey(const Key('gateway_change_default_button'));
     await tester.ensureVisible(changeDefault);
+    await tester.pumpAndSettle();
     await tester.tap(changeDefault);
     await tester.pumpAndSettle();
     expect(find.text('VOXI-Vodafone UK eSIM'), findsOneWidget);
@@ -486,6 +489,7 @@ void main() {
 
     final quickDownload = find.byKey(const Key('gateway_quick_download_tile'));
     await tester.ensureVisible(quickDownload);
+    await tester.pumpAndSettle();
     await tester.tap(quickDownload);
     await tester.pumpAndSettle();
     expect(find.text('快捷下卡 (Download eSIM)'), findsOneWidget);
