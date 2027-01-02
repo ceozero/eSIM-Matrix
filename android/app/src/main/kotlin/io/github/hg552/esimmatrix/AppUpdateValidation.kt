@@ -126,6 +126,23 @@ internal object AppUpdateValidation {
             else -> null
         }
 
+    /**
+     * Whether a cached Root probe result is still fresh enough to reuse during
+     * capability polling, avoiding repeated `su` forks that can stall on
+     * idle/low-end devices and time out `getCapabilities()`.
+     */
+    fun isRootProbeCacheValid(
+        cachedAtMillis: Long,
+        nowMillis: Long,
+        hadRoot: Boolean,
+        ttlWithRootMillis: Long = 20_000L,
+        ttlWithoutRootMillis: Long = 8_000L,
+    ): Boolean {
+        if (cachedAtMillis <= 0L || nowMillis < cachedAtMillis) return false
+        val ttl = if (hadRoot) ttlWithRootMillis else ttlWithoutRootMillis
+        return nowMillis - cachedAtMillis < ttl
+    }
+
     /** Extracts the lowercase host from an HTTPS URL, rejecting userinfo spoofing. */
     private fun extractHttpsHost(url: String?): String? {
         if (url.isNullOrBlank()) return null

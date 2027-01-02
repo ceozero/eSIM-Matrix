@@ -2,6 +2,17 @@
 
 All notable changes to **eSIM-Matrix** (formerly eUICC-Nexus, based on upstream NekokoLPA2) are documented in this file.
 
+## [1.4.9+163] - 2027-01-02
+
+### 🛡️ 修复 Android 17 SELinux 拦截 Magisk Root 与更新能力探测超时误抹除 (Fix Android 17 `priv_app_all` SELinux & Capability Probe Timeout)
+- **新增 Android 17+（API 37）Magisk SELinux 放行规则（⚠️ 本版新增了 `magisk_template/sepolicy.rule` 并更新了 `magisk_template/customize.sh`，特权版用户需刷入本版 Magisk 模块 zip 并重启一次以生效；Android 16 及以下旧系统自动安全忽略未知域，无副作用）**：
+  - Android 17 将 `targetSdk=36` 的特权应用划分到新域 `u:r:priv_app_36`（归属 `priv_app_all`），导致 Magisk 31.1 默认规则下 App 调用 `su` 连接 `/debug_ramdisk/.magisk/device/socket` 被 `avc: denied { connectto }` 拦截，使 `hasRoot` 与「🧩 刷模块」始终为 `false`；
+  - 新增 `magisk_template/sepolicy.rule`（`allow priv_app_all magisk unix_stream_socket { getopt connectto }`），并纳入 `scripts/package_rooted_android.py` 打包、LF 换行、完整性校验与 `template_sha256` 计算。
+- **修复低功耗/息屏时 `getCapabilities()` 超时导致更新按钮消失及 Android 7.x 兼容问题**：
+  - `AppUpdaterPlugin` 将能力探测改为双线程并发执行，并为 `probeRootEnvironment()` 增加并发合并（`CountDownLatch`）与短时 TTL 缓存（有 Root 缓存 20s / 无 Root 缓存 8s，实际执行安装或重启时仍强制实时探测），避免多路查询排队 fork `su` 拖慢或超过 8 秒超时；同时用 `runCatching` 保护 `canRequestPackageInstalls`，并新增兼容 Android 7.0/7.1（API 24/25）的 `waitForProcess` / `destroyProcessQuietly` 替换仅 API 26+ 可用的 `Process.waitFor(timeout, TimeUnit)` / `destroyForcibly()`；
+  - `RemoteGatewayService.getUpdateInfo()` 在 `getCapabilities()` 偶发超时或返回 `unsupported` 时保留上次已探测到的有效能力缓存，不再覆盖抹除 `supported` 与 `canPrivilegedInstall` 导致 Hub 误判无法下发更新。
+- **补充三端单元测试**：在 `AppUpdateValidationTest`、`remote_gateway_dashboard_test.dart`、`test_package_rooted_android.py` 与 `test_generate_privileged_update_feeds.py` 补充 Root 探测缓存 TTL、能力超时保留与 `sepolicy.rule` 打包校验测试。
+
 ## [1.4.9+162] - 2027-01-01
 
 ### 🎨 重构「短信转发」页面交互与视觉布局 (Redesigned SMS Relay & Gateway Console)

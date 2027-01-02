@@ -67,6 +67,8 @@ class PrivilegedUpdateFeedsTest(unittest.TestCase):
             )
             priv_xml = archive.read(packager.PERMISSION_PATH).decode("utf-8")
             self.assertIn("android.permission.INSTALL_PACKAGES", priv_xml)
+            sepolicy = archive.read(packager.SEPOLICY_RULE_PATH).decode("utf-8")
+            self.assertIn("priv_app_all", sepolicy)
 
     def test_generate_feeds_outputs_magisk_and_app_feed_json(self):
         packager.package(self.apk, self.zip_path, "1.4.8+152")

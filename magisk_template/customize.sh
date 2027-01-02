@@ -28,6 +28,7 @@ for required in \
   "$PRIVAPP_XML" \
   "$DEFAULT_PERM_XML" \
   "$MODPATH/service.sh" \
+  "$MODPATH/sepolicy.rule" \
   "$MODPATH/template_sha256" \
   "$SYS_TPL_SHA" \
   "$APK_SHA_FILE" \

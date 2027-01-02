@@ -56,7 +56,14 @@ class RootedModuleTest(unittest.TestCase):
             )
             self.assertIn(b"apk_sha256", customizer)
             self.assertIn(b"apk_size", customizer)
+            self.assertIn(b"sepolicy.rule", customizer)
             self.assertIn(b"abort ", customizer)
+            sepolicy = archive.read(module.SEPOLICY_RULE_PATH)
+            self.assertNotIn(b"\r\n", sepolicy)
+            self.assertIn(
+                b"allow priv_app_all magisk unix_stream_socket { getopt connectto }",
+                sepolicy,
+            )
             self.assertIn(b"version=v2.4.0\nversionCode=600", archive.read("module.prop"))
             self.assertEqual(archive.getinfo("customize.sh").external_attr >> 16, 0o100755)
 

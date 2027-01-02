@@ -3521,11 +3521,15 @@ class RemoteGatewayService {
     final job = await _appUpdater.getState();
 
     if (!stateOnly) {
+      final previousCaps = _cachedUpdateCapabilities;
       final caps = await _appUpdater.getCapabilities().timeout(
         const Duration(seconds: 8),
-        onTimeout: () => const AppUpdateCapabilities.unsupported(),
+        onTimeout: () =>
+            previousCaps ?? const AppUpdateCapabilities.unsupported(),
       );
-      _cachedUpdateCapabilities = caps;
+      if (caps.supported || previousCaps == null || !previousCaps.supported) {
+        _cachedUpdateCapabilities = caps;
+      }
       if (refresh || _lastUpdateCheckAtMillis == null) {
         final found = await _updateService
             .checkForUpdates()

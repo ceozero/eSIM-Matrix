@@ -15,11 +15,13 @@ DEFAULT_PERMISSION_PATH = (
 )
 APK_SHA256_PATH = "apk_sha256"
 APK_SIZE_PATH = "apk_size"
+SEPOLICY_RULE_PATH = "sepolicy.rule"
 TEMPLATE_SHA256_PATH = "template_sha256"
 SYSTEM_TEMPLATE_SHA256_PATH = "system/etc/esim_matrix_template_sha256"
 TEMPLATE_HASH_INPUTS = (
     "customize.sh",
     "service.sh",
+    SEPOLICY_RULE_PATH,
     "privapp-permissions-io.github.hg552.esimmatrix.xml",
     "default-permissions-io.github.hg552.esimmatrix.xml",
 )
@@ -27,6 +29,7 @@ LF_TEXT_FILES = {
     "module.prop",
     "customize.sh",
     "service.sh",
+    SEPOLICY_RULE_PATH,
     APK_SHA256_PATH,
     APK_SIZE_PATH,
     PERMISSION_PATH,
@@ -96,6 +99,7 @@ def package(
         "module.prop": prop.replace("\r\n", "\n").encode("utf-8"),
         "customize.sh": _read_lf(template / "customize.sh"),
         "service.sh": _read_lf(template / "service.sh"),
+        SEPOLICY_RULE_PATH: _read_lf(template / SEPOLICY_RULE_PATH),
         APK_SHA256_PATH: f"{apk_sha256}\n".encode("utf-8"),
         APK_SIZE_PATH: f"{apk_size}\n".encode("utf-8"),
         TEMPLATE_SHA256_PATH: f"{template_sha256}\n".encode("utf-8"),

@@ -283,4 +283,16 @@ class AppUpdateValidationTest {
             ),
         )
     }
+
+    @Test
+    fun validatesRootProbeCacheTtlAndClockBounds() {
+        assertFalse(AppUpdateValidation.isRootProbeCacheValid(0L, 1_000L, hadRoot = true))
+        assertFalse(AppUpdateValidation.isRootProbeCacheValid(5_000L, 4_999L, hadRoot = true))
+
+        assertTrue(AppUpdateValidation.isRootProbeCacheValid(1_000L, 20_999L, hadRoot = true))
+        assertFalse(AppUpdateValidation.isRootProbeCacheValid(1_000L, 21_000L, hadRoot = true))
+
+        assertTrue(AppUpdateValidation.isRootProbeCacheValid(1_000L, 8_999L, hadRoot = false))
+        assertFalse(AppUpdateValidation.isRootProbeCacheValid(1_000L, 9_000L, hadRoot = false))
+    }
 }

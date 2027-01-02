@@ -685,6 +685,33 @@ void main() {
       expect((rebooted.body! as Map)['rebooting'], isTrue);
       expect(fakeAppUpdater.rebootCalls, 1);
     });
+
+    test(
+      'transient unsupported capability probe preserves previously detected capabilities',
+      () async {
+        final firstRes = await get('/api/v1/update');
+        expect(firstRes.statusCode, HttpStatus.ok);
+        final firstBody =
+            jsonDecode(await firstRes.transform(utf8.decoder).join()) as Map;
+        final firstCaps = firstBody['capabilities'] as Map;
+        expect(firstCaps['supported'], isTrue);
+        expect(firstCaps['canPrivilegedInstall'], isTrue);
+        expect(firstCaps['hasRoot'], isTrue);
+
+        // Simulate a transient timeout/error returning unsupported().
+        fakeAppUpdater.capabilitiesOverride =
+            const AppUpdateCapabilities.unsupported();
+
+        final secondRes = await get('/api/v1/update');
+        expect(secondRes.statusCode, HttpStatus.ok);
+        final secondBody =
+            jsonDecode(await secondRes.transform(utf8.decoder).join()) as Map;
+        final secondCaps = secondBody['capabilities'] as Map;
+        expect(secondCaps['supported'], isTrue);
+        expect(secondCaps['canPrivilegedInstall'], isTrue);
+        expect(secondCaps['hasRoot'], isTrue);
+      },
+    );
   });
 
   group('Reader timeout fallbacks', () {
@@ -1210,10 +1237,12 @@ class _FakeAppUpdater extends AppUpdaterService {
 
   String? lastMode;
   int rebootCalls = 0;
+  AppUpdateCapabilities? capabilitiesOverride;
   AppUpdateJobState currentState = const AppUpdateJobState();
 
   @override
   Future<AppUpdateCapabilities> getCapabilities() async =>
+      capabilitiesOverride ??
       const AppUpdateCapabilities(
         supported: true,
         packageName: 'io.github.hg552.esimmatrix.privileged',

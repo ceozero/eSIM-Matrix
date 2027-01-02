@@ -54,11 +54,20 @@ class AppUpdaterPlugin :
     private val worker = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "app-updater-worker").apply { isDaemon = true }
     }
-    private val probeExecutor = Executors.newSingleThreadExecutor { runnable ->
+    private val probeExecutor = Executors.newFixedThreadPool(2) { runnable ->
         Thread(runnable, "app-updater-probe").apply { isDaemon = true }
     }
     private val main = Handler(Looper.getMainLooper())
     private val busy = AtomicBoolean(false)
+    private val rootProbeLock = Any()
+
+    @Volatile
+    private var cachedRootProbe: RootProbeResult? = null
+
+    @Volatile
+    private var cachedRootProbeAtMillis: Long = 0L
+
+    private var inFlightRootProbeLatch: CountDownLatch? = null
 
     @Volatile
     private var state: UpdateJobState = UpdateJobState()
@@ -210,7 +219,7 @@ class AppUpdaterPlugin :
                 (requestedMode == "auto" && !privilegedInstall)
         val probe =
             if (needsRootProbe) {
-                probeRootEnvironment()
+                probeRootEnvironment(forceRefresh = true)
             } else {
                 RootProbeResult(hasRoot = false)
             }
@@ -639,7 +648,7 @@ class AppUpdaterPlugin :
             fallbackErrorMessage: String,
         ) {
             AppUpdateInstallReceiver.clearPendingRelaunch(ctx)
-            val fallbackProbe = probeRootEnvironment()
+            val fallbackProbe = probeRootEnvironment(forceRefresh = true)
             val fallbackMode =
                 AppUpdateValidation.selectPrivilegedFallbackMode(
                     hasRoot = fallbackProbe.hasRoot && apkFile.exists(),
@@ -836,7 +845,7 @@ class AppUpdaterPlugin :
         probeExecutor.execute {
             val res =
                 runCatching {
-                    val probe = probeRootEnvironment()
+                    val probe = probeRootEnvironment(forceRefresh = true)
                     if (!probe.hasRoot) {
                         throw IllegalStateException("未获取 Root 权限，无法重启设备")
                     }
@@ -910,7 +919,66 @@ class AppUpdaterPlugin :
             AppUpdateValidation.normalizeSha256(file.readText(Charsets.UTF_8))
         }.getOrNull()
 
-    private fun probeRootEnvironment(): RootProbeResult {
+    private fun probeRootEnvironment(forceRefresh: Boolean = false): RootProbeResult {
+        var waitLatch: CountDownLatch? = null
+        var ownLatch: CountDownLatch? = null
+        synchronized(rootProbeLock) {
+            val cached = cachedRootProbe
+            val now = System.currentTimeMillis()
+            if (!forceRefresh &&
+                cached != null &&
+                AppUpdateValidation.isRootProbeCacheValid(
+                    cachedAtMillis = cachedRootProbeAtMillis,
+                    nowMillis = now,
+                    hadRoot = cached.hasRoot,
+                )
+            ) {
+                return cached
+            }
+            val existingLatch = inFlightRootProbeLatch
+            if (existingLatch != null) {
+                waitLatch = existingLatch
+            } else {
+                val created = CountDownLatch(1)
+                inFlightRootProbeLatch = created
+                ownLatch = created
+            }
+        }
+        val activeWait = waitLatch
+        if (activeWait != null) {
+            runCatching { activeWait.await(3500, TimeUnit.MILLISECONDS) }
+            val joined = cachedRootProbe
+            if (joined != null && (!forceRefresh || joined.hasRoot)) {
+                return joined
+            }
+            if (!forceRefresh) {
+                return RootProbeResult(hasRoot = false)
+            }
+            return executeRootProbeAndCache()
+        }
+        val latchToRelease = ownLatch
+        return try {
+            executeRootProbeAndCache()
+        } finally {
+            synchronized(rootProbeLock) {
+                if (latchToRelease != null && inFlightRootProbeLatch === latchToRelease) {
+                    inFlightRootProbeLatch = null
+                }
+            }
+            latchToRelease?.countDown()
+        }
+    }
+
+    private fun executeRootProbeAndCache(): RootProbeResult {
+        val result = executeRootProbeOnce()
+        synchronized(rootProbeLock) {
+            cachedRootProbe = result
+            cachedRootProbeAtMillis = System.currentTimeMillis()
+        }
+        return result
+    }
+
+    private fun executeRootProbeOnce(): RootProbeResult {
         val su = resolveSuBinary()
         val script =
             """
@@ -993,9 +1061,9 @@ class AppUpdaterPlugin :
                     input.copyTo(output, bufferSize = 64 * 1024)
                 }
             }
-            val finished = process.waitFor(60, TimeUnit.SECONDS)
+            val finished = waitForProcess(process, 60)
             if (!finished) {
-                process.destroyForcibly()
+                destroyProcessQuietly(process)
                 reader.join(500)
                 throw IllegalStateException("复制更新包到 $destPath 超时")
             }
@@ -1021,9 +1089,9 @@ class AppUpdaterPlugin :
         val reader = startDrainThread(process, outBuilder)
         try {
             process.outputStream.use { it.write(bytes) }
-            val finished = process.waitFor(10, TimeUnit.SECONDS)
+            val finished = waitForProcess(process, 10)
             if (!finished) {
-                process.destroyForcibly()
+                destroyProcessQuietly(process)
                 reader.join(500)
                 throw IllegalStateException("写入脚本 $destPath 超时")
             }
@@ -1086,9 +1154,9 @@ class AppUpdaterPlugin :
                     isDaemon = true
                     start()
                 }
-            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            val finished = waitForProcess(process, timeoutSeconds)
             if (!finished) {
-                process.destroyForcibly()
+                destroyProcessQuietly(process)
                 reader.join(500)
                 ShellResult(-1, "command timed out after ${timeoutSeconds}s")
             } else {
@@ -1098,6 +1166,36 @@ class AppUpdaterPlugin :
         } catch (e: Throwable) {
             ShellResult(-1, e.message ?: e.javaClass.simpleName)
         }
+
+    private fun waitForProcess(process: Process, timeoutSeconds: Long): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+        }
+        val latch = CountDownLatch(1)
+        val waiter =
+            Thread {
+                runCatching { process.waitFor() }
+                latch.countDown()
+            }.apply {
+                isDaemon = true
+                start()
+            }
+        val done = latch.await(timeoutSeconds, TimeUnit.SECONDS)
+        if (!done) {
+            waiter.interrupt()
+        }
+        return done
+    }
+
+    private fun destroyProcessQuietly(process: Process) {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                process.destroyForcibly()
+            } else {
+                process.destroy()
+            }
+        }
+    }
 
     private fun resolveSuBinary(): String =
         runCatching {
@@ -1174,11 +1272,13 @@ class AppUpdaterPlugin :
     }
 
     private fun canRequestPackageInstalls(ctx: Context): Boolean =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ctx.packageManager.canRequestPackageInstalls()
-        } else {
-            true
-        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ctx.packageManager.canRequestPackageInstalls()
+            } else {
+                true
+            }
+        }.getOrDefault(false)
 
     private fun systemInstallerPackage(ctx: Context): String? =
         INSTALLER_PACKAGES.firstOrNull { pkg ->

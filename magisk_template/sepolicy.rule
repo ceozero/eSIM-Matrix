@@ -1,0 +1,4 @@
+# Allow Android 17+ (API 37) versioned privileged app domains (e.g. priv_app_36,
+# members of priv_app_all) to connect to Magisk's daemon socket so privileged
+# builds retain Root and Magisk module update support on Android 17+.
+allow priv_app_all magisk unix_stream_socket { getopt connectto }
